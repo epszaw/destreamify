@@ -126,7 +126,7 @@ resumable: tracks already downloaded are skipped.`,
 	root.PersistentFlags().IntVar(&g.minBitrate, "min-bitrate", 192, "drop lossy files below this bitrate in kbps (0 = keep all)")
 	root.PersistentFlags().Float64Var(&g.auto, "auto", 0.85, "score threshold for a confident match")
 
-	root.AddCommand(checkCmd(g), statusCmd(g))
+	root.AddCommand(checkCmd(g), statusCmd(g), dockerfileCmd())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

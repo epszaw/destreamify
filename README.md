@@ -20,6 +20,7 @@ go build -o destreamify ./cmd/destreamify
 ## Usage
 
 ```sh
+./destreamify dockerfile # only with a bare binary: writes compose.yml and .env.example here
 cp .env.example .env    # Soulseek login and slskd API key
 docker compose up -d    # starts slskd on http://localhost:5030
 
@@ -31,7 +32,7 @@ docker compose up -d    # starts slskd on http://localhost:5030
 
 [`examples/cc.csv`](examples/cc.csv) lists Creative Commons tracks to try it on.
 
-**CSV:** needs a header with `artist` and `title`. `album`, `duration` and `playlist` columns are optional.
+**CSV:** needs a header with `artist` and `title`. `album`, `duration` and `playlist` columns are optional. Format details and a prompt for making the list with an AI assistant: [docs/csv.md](docs/csv.md).
 
 **Spotify:** request **Account data** at [spotify.com/account/privacy](https://www.spotify.com/account/privacy/), unpack the archive and pass the folder (or `YourLibrary.json` / `Playlist*.json`). Before downloading, you pick the playlists to fetch. Step by step guide, file contents and limits: [docs/spotify.md](docs/spotify.md).
 
