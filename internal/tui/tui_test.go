@@ -59,7 +59,7 @@ func TestView(t *testing.T) {
 		t.Errorf("bars differ:\n%s\n%s", v[0], v[2])
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}}) // page down, clamped
-	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "3.") || !strings.Contains(v, "rows 3–5 of 5 · [ - PgUp, ] - PgDown") {
+	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "3.") || !strings.Contains(v, "rows 3–5 of 5 · / - search · [ - PgUp, ] - PgDown") {
 		t.Errorf("scroll wrong:\n%s", v)
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}}) // page up
@@ -348,5 +348,93 @@ func TestSkip(t *testing.T) {
 	m, _ = m.Update(skippedMsg{0})
 	if v := ansi.Strip(m.View()); !strings.Contains(v, "nothing is queued at a peer") {
 		t.Errorf("zero skipped:\n%s", v)
+	}
+}
+
+func typeText(m tea.Model, s string) tea.Model {
+	for _, r := range s {
+		if r == ' ' {
+			m, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+		} else {
+			m, _ = m.Update(key(r))
+		}
+	}
+	return m
+}
+
+func TestSearch(t *testing.T) {
+	var m tea.Model = New([]string{
+		"Kevin MacLeod - Monkeys Spinning Monkeys", "Kevin MacLeod - Sneaky Snitch",
+		"Nine Inch Nails - Discipline", "Jonathan Coulton - Code Monkey",
+	}, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 20})
+	m, _ = m.Update(Update{Row: 3, Phase: Failed})
+	shown := func() []int { return m.(Model).visible() }
+
+	m, _ = m.Update(key('/'))
+	m = typeText(m, "monkey KEVIN") // every word, any order and case
+	if got := shown(); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("visible %v", got)
+	}
+	v := ansi.Strip(m.View())
+	if !strings.Contains(v, "/monkey KEVIN█ type to search · enter - keep · esc - clear") {
+		t.Errorf("prompt:\n%s", v)
+	}
+	if !strings.HasPrefix(v, "1. ") {
+		t.Errorf("rows keep their numbers:\n%s", v)
+	}
+	// Keys go to the query while typing: q does not quit, f does not filter.
+	m, cmd := m.Update(key('q'))
+	if cmd != nil || m.(Model).query != "monkey KEVINq" || m.(Model).filter != ShowAll {
+		t.Errorf("q while typing: query %q", m.(Model).query)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if q := m.(Model).query; q != "monkey " {
+		t.Errorf("after backspace and ctrl+w: %q", q)
+	}
+	if got := shown(); len(got) != 2 || got[1] != 3 {
+		t.Errorf("monkey: visible %v", got)
+	}
+
+	// enter keeps the filter, and the keys work again.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if mm := m.(Model); mm.editing || mm.query != "monkey" {
+		t.Errorf("enter: editing %v, query %q", mm.editing, mm.query)
+	}
+	if v := ansi.Strip(m.View()); !strings.Contains(v, `search: "monkey" (esc - clear)`) || !strings.Contains(v, "q - stop") {
+		t.Errorf("kept filter:\n%s", v)
+	}
+	// The search combines with the status filter.
+	for range ShowFailed {
+		m, _ = m.Update(key('f'))
+	}
+	if got := shown(); len(got) != 1 || got[0] != 3 {
+		t.Errorf("monkey + failed: visible %v", got)
+	}
+	m, _ = m.Update(key('f'))
+	if v := ansi.Strip(m.View()); !strings.Contains(v, `no tracks match "monkey", filter: review (esc - clear search)`) {
+		t.Errorf("empty result:\n%s", v)
+	}
+
+	// esc clears the search instead of quitting.
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmd != nil || m.(Model).query != "" || m.(Model).stopping {
+		t.Errorf("esc should clear the search, not stop")
+	}
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "/ - search") {
+		t.Errorf("search hint:\n%s", v)
+	}
+
+	// esc while typing drops the query.
+	m, _ = m.Update(key('/'))
+	m = typeText(m, "nails")
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if mm := m.(Model); mm.editing || mm.query != "" {
+		t.Errorf("esc while typing: editing %v, query %q", mm.editing, mm.query)
+	}
+	// Then esc stops as before.
+	if m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); !m.(Model).stopping {
+		t.Error("esc without a search should stop")
 	}
 }

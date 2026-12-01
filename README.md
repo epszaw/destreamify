@@ -49,11 +49,11 @@ Progress is a live table:
 
 ──────────────────────────────────────────────────────────────────────────
 Total: 3/8, Downloaded: 1, Failed: 1, Review: 1, Not found: 0, Time elapsed: 02:42
-[ - PgUp, ] - PgDown · f/F - show [all|search|in progress|done|failed|review|not found] only
+/ - search · [ - PgUp, ] - PgDown · f/F - show [all|search|in progress|done|failed|review|not found] only
 q - stop · s - skip queued peer · r - retry failed/not found · i - download uncertain · o - open ./downloads · l - open log ~/.config/destreamify/logs.txt
 ```
 
-`✓` downloaded, `✗` failed, `?` not found or uncertain, `•` found and waiting for a slot, `·` not started. The keys are listed in the footer. Runs are resumable: the next run skips what is already downloaded.
+`✓` downloaded, `✗` failed, `?` not found or uncertain, `•` found and waiting for a slot, `·` not started. The keys are listed in the footer. `/` searches titles as you type: `enter` keeps the result, `esc` clears it. Runs are resumable: the next run skips what is already downloaded.
 
 All flags (output folder, formats, quality, timeouts, `--force`, `--include-review`…): `./destreamify --help`.
 

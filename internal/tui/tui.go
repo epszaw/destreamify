@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -131,6 +132,8 @@ type Model struct {
 	includeOn     bool             // uncertain matches are downloaded (--include-review or i)
 	confirmQuit   bool             // q pressed while downloading: waiting for y / n
 	skip          func() int       // skips downloads queued at a peer; enables the s key
+	query         string           // full-text filter on titles, set with /
+	editing       bool             // typing the query: keys go to it
 }
 
 // New builds the table. cancel is called when the user asks to stop.
@@ -310,7 +313,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.editing {
+			return m.editQuery(msg)
+		}
 		switch msg.String() {
+		case "/":
+			m.editing = true
 		case "up", "k":
 			m.offset--
 		case "down", "j":
@@ -364,6 +372,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, openCmd(m.logFile, false)
 			}
 		case "q", "esc":
+			if msg.String() == "esc" && m.query != "" {
+				m.query, m.offset = "", 0
+				break
+			}
 			if len(m.rowsIn(Downloading)) > 0 {
 				m.confirmQuit = true
 				break
@@ -409,17 +421,75 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// editQuery handles a key while the search query is typed: the table is
+// filtered as you type, enter keeps the filter, esc drops it.
+func (m Model) editQuery(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	q := m.query
+	switch msg.Type {
+	case tea.KeyEnter:
+		m.editing = false
+		q = strings.TrimSpace(q)
+	case tea.KeyEsc:
+		m.editing, q = false, ""
+	case tea.KeyCtrlC:
+		m.editing = false
+		return m.quit()
+	case tea.KeyBackspace:
+		if r := []rune(q); len(r) > 0 {
+			q = string(r[:len(r)-1])
+		}
+	case tea.KeyCtrlW:
+		q = strings.TrimRightFunc(q, unicode.IsSpace)
+		q = q[:strings.LastIndexFunc(q, unicode.IsSpace)+1]
+	case tea.KeyCtrlU:
+		q = ""
+	case tea.KeySpace:
+		q += " "
+	case tea.KeyRunes:
+		q += strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return ' ' // a pasted newline
+			}
+			return r
+		}, string(msg.Runes))
+	case tea.KeyUp:
+		m.offset--
+	case tea.KeyDown:
+		m.offset++
+	case tea.KeyPgUp:
+		m.offset -= m.listHeight()
+	case tea.KeyPgDown:
+		m.offset += m.listHeight()
+	}
+	if q != m.query {
+		m.query, m.offset = q, 0
+	}
+	m.clamp()
+	return m, nil
+}
+
 const footerLines = 4 // separator, summary, keys, status
 
-// visible returns the indices of the rows that pass the filter.
+// visible returns the indices of the rows that pass the filter and contain
+// every word of the search query, in any order and case.
 func (m Model) visible() []int {
+	words := strings.Fields(strings.ToLower(m.query))
 	vis := make([]int, 0, len(m.rows))
 	for i, r := range m.rows {
-		if m.filter.match(r.phase) {
+		if m.filter.match(r.phase) && containsAll(strings.ToLower(r.title), words) {
 			vis = append(vis, i)
 		}
 	}
 	return vis
+}
+
+func containsAll(s string, words []string) bool {
+	for _, w := range words {
+		if !strings.Contains(s, w) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m Model) listHeight() int {
@@ -442,7 +512,11 @@ func (m Model) View() string {
 		b.WriteByte('\n')
 	}
 	if len(vis) == 0 {
-		b.WriteString(dim.Render(fmt.Sprintf("no tracks: %s (f - change filter)", m.filter)))
+		empty := fmt.Sprintf("no tracks: %s (f - change filter)", m.filter)
+		if m.query != "" {
+			empty = fmt.Sprintf("no tracks match %q, filter: %s (esc - clear search)", m.query, m.filter)
+		}
+		b.WriteString(dim.Render(empty))
 		b.WriteByte('\n')
 	}
 	// Pin the footer to the bottom of the terminal.
@@ -459,7 +533,14 @@ func (m Model) View() string {
 	b.WriteString(ansi.Truncate(m.keysLine(len(vis), h), w, "…"))
 	b.WriteByte('\n')
 	status := runewidth.Truncate(m.statusLine(), w, "…")
-	if m.confirmQuit {
+	if m.editing {
+		prompt := "/" + m.query
+		if over := runewidth.StringWidth(prompt) + 1 - w/2; over > 0 {
+			prompt = "…" + runewidth.TruncateLeft(prompt, over+1, "") // keep the end in sight
+		}
+		b.WriteString(active.Render(prompt+"█") +
+			ansi.Truncate(dim.Render(" type to search · enter - keep · esc - clear"), w-runewidth.StringWidth(prompt)-1, "…"))
+	} else if m.confirmQuit {
 		b.WriteString(yellow.Bold(true).Render(status))
 	} else {
 		b.WriteString(dim.Render(status))
@@ -472,6 +553,11 @@ func (m Model) keysLine(n, h int) string {
 	var parts []string
 	if n > h {
 		parts = append(parts, dim.Render(fmt.Sprintf("rows %d–%d of %d", m.offset+1, m.offset+h, n)))
+	}
+	if m.query != "" && !m.editing {
+		parts = append(parts, dim.Render("search: ")+active.Render(fmt.Sprintf("%q", m.query))+dim.Render(" (esc - clear)"))
+	} else {
+		parts = append(parts, dim.Render("/ - search"))
 	}
 	parts = append(parts, dim.Render("[ - PgUp, ] - PgDown"))
 	opts := make([]string, filterCount)
