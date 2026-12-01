@@ -1,0 +1,11 @@
+/destreamify
+/data/
+/library/
+.env
+destreamify.json
+destreamify.json.tmp
+*.state.json
+logs.txt
+*.lock
+/downloads/
+.DS_Store
