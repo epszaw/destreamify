@@ -275,8 +275,8 @@ func TestRetry(t *testing.T) {
 	r.retry(ctx, []int{0}) // after cancel: ignored, must not panic
 }
 
-// TestIncludeReview: the i key downloads an uncertain match from its stored
-// candidates and turns on downloading uncertain matches for the rest of the run.
+// TestIncludeReview: enter on an uncertain match downloads it from its stored
+// candidates, without turning on downloading later uncertain matches.
 func TestIncludeReview(t *testing.T) {
 	// auto 0.95: the exact file (score 0.9 without a duration) is only "review".
 	r, finished, counts := interactiveRunner(t, 0.95, []tracks.Track{{Artist: "Radiohead", Title: "Paranoid Android"}})
@@ -288,19 +288,15 @@ func TestIncludeReview(t *testing.T) {
 		t.Fatalf("first pass: %+v", u)
 	}
 	searches := counts().searches
-	r.includeReview(ctx, []int{0}, false) // i on the selected row
+	r.includeReview(ctx, []int{0})
 	if u := finished(); u.Phase != tui.Done {
-		t.Fatalf("after i: %+v", u)
+		t.Fatalf("after enter: %+v", u)
 	}
 	if counts().searches != searches || counts().enqueued != 1 {
 		t.Errorf("want a download without a search: %+v", counts())
 	}
 	if r.withReview.Load() {
 		t.Error("only the selected row should be downloaded, not later uncertain matches")
-	}
-	r.includeReview(ctx, nil, true) // i without a selection
-	if !r.withReview.Load() {
-		t.Error("later searches should download uncertain matches")
 	}
 }
 
@@ -332,5 +328,74 @@ func TestPlaylists(t *testing.T) {
 	got := keepPlaylists(input, pls, []bool{true, false, true})
 	if len(got) != 3 || got[0].Title != "1" || got[1].Title != "3" || got[2].Title != "4" {
 		t.Errorf("kept: %+v", got)
+	}
+}
+
+// TestPauseResume: P parks queued rows when a worker takes them and stops
+// running ones; R queues them again, as a search or a download with the
+// candidates that are left.
+func TestPauseResume(t *testing.T) {
+	r, _, _ := interactiveRunner(t, 0.85, []tracks.Track{{Artist: "A", Title: "1"}, {Artist: "B", Title: "2"}, {Artist: "C", Title: "3"}})
+	var ups []tui.Update
+	r.send = func(m any) {
+		if u, ok := m.(tui.Update); ok {
+			ups = append(ups, u)
+		}
+	}
+	last := func() tui.Update { return ups[len(ups)-1] }
+	r.searchQ, r.dlQ = make(chan int, 3), make(chan dlJob, 3)
+	ctx := context.Background()
+
+	// Row 0 waits in the search queue: shown as paused at once, parked when taken.
+	r.queueSearch(0)
+	<-r.searchQ
+	r.pause([]int{0, 2}) // row 2 is not queued: ignored
+	if len(ups) != 1 || last() != (tui.Update{Row: 0, Phase: tui.Paused, Note: "paused"}) {
+		t.Fatalf("pause queued row: %+v", ups)
+	}
+	if _, ok := r.begin(ctx, dlJob{row: 0}); ok {
+		t.Fatal("a paused row must not start")
+	}
+	r.resume([]int{0})
+	if i := <-r.searchQ; i != 0 || last().Phase != tui.Waiting || r.pending != 1 {
+		t.Errorf("resume parked search: row %d, %+v, pending %d", i, last(), r.pending)
+	}
+
+	// Row 1 is downloading: P cancels its job, finish parks what is left.
+	cands := []results.Candidate{{Username: "u", Filename: "f", Size: 1, Ext: "flac", BitRate: 0}}
+	r.queueDownload(dlJob{row: 1, cands: cands})
+	j := <-r.dlQ
+	jctx, ok := r.begin(ctx, j)
+	if !ok {
+		t.Fatal("begin")
+	}
+	r.pause([]int{1})
+	if !errors.Is(context.Cause(jctx), pipeline.ErrPaused) {
+		t.Fatalf("job context: %v", context.Cause(jctx))
+	}
+	if !r.finish(ctx, jctx, j, false) || last().Phase != tui.Paused {
+		t.Fatalf("finish after pause: %+v", last())
+	}
+	r.resume([]int{1})
+	if j := <-r.dlQ; j.row != 1 || len(j.cands) != 1 || last().Phase != tui.Found {
+		t.Errorf("resume parked download: %+v, %+v", j, last())
+	}
+
+	// R before the stopped job finishes: finish queues it again itself.
+	jctx, _ = r.begin(ctx, dlJob{row: 1, cands: cands})
+	r.pause([]int{1})
+	r.resume([]int{1})
+	r.finish(ctx, jctx, dlJob{row: 1, cands: cands}, false)
+	if j := <-r.dlQ; j.row != 1 || r.paused[1] {
+		t.Errorf("resumed while stopping: %+v, paused %v", j, r.paused[1])
+	}
+
+	// P too late: the job got done, and the row is not left paused.
+	jctx, _ = r.begin(ctx, dlJob{row: 1, cands: cands})
+	r.mu.Lock()
+	r.paused[1] = true // as if P came while the job finished
+	r.mu.Unlock()
+	if r.finish(ctx, jctx, dlJob{row: 1}, false) || r.paused[1] || r.live[1] {
+		t.Errorf("late pause: paused %v, live %v", r.paused[1], r.live[1])
 	}
 }

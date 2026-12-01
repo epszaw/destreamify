@@ -52,7 +52,7 @@ Everything is selected at first. `space` toggles a playlist, `enter` starts, and
 ## Limitations
 
 - **Only your own playlists.** Playlists you merely follow (other users', Spotify's editorial and generated ones) are not in the export. To include one, copy its tracks into a playlist of your own in Spotify and request the data again.
-- **No durations.** The export has no track lengths, so matching cannot use the duration check for these tracks. Uncertain matches are more likely; they are downloaded only with the `i` key or `--include-review`.
+- **No durations.** The export has no track lengths, so matching cannot use the duration check for these tracks. Uncertain matches are more likely; they are downloaded only with `enter` in the table or `--include-review`.
 - **A snapshot.** The export reflects your library on the day you requested it. For newer changes, request it again.
 
 ## File format

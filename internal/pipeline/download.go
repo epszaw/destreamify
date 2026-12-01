@@ -216,6 +216,10 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 		rep(StageConnecting, 0, 0, time.Time{})
 		local, err := d.fetch(ctx, t.Key(), c, rep)
 		d.release(c.Username, err)
+		if err != nil && errors.Is(context.Cause(ctx), ErrPaused) {
+			d.abandon(c)
+			return "", cands, ctx.Err()
+		}
 		if err == nil {
 			rep(StageImporting, 0, c.Size, time.Time{})
 			dest, err := d.importFile(t, local, c.Ext)
@@ -231,6 +235,12 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 		d.logf("  ✗ %s from %s: %v", path.Base(slash(c.Filename)), c.Username, err)
 	}
 }
+
+// ErrPaused is the cause to cancel a Download's context with when the user
+// pauses it: the transfer is then cancelled in slskd too, so it stops using
+// the peer's queue slot and bandwidth. Plain cancellation (the run stops)
+// leaves the transfer to slskd, and the next run picks it up.
+var ErrPaused = errors.New("paused")
 
 var (
 	errQueueTimeout = errors.New("queued too long")
@@ -348,6 +358,22 @@ func (d *Downloader) cancel(username, id string) {
 	_ = d.Client.CancelDownload(ctx, username, id, false)
 	time.Sleep(time.Second)
 	_ = d.Client.CancelDownload(ctx, username, id, true)
+}
+
+// abandon cancels and removes the unfinished transfers of c in slskd.
+func (d *Downloader) abandon(c *results.Candidate) {
+	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	ts, err := d.Client.UserDownloads(ctx, c.Username)
+	done()
+	if err != nil {
+		d.logf("  pause: cannot list transfers of %s: %v", c.Username, err)
+		return
+	}
+	for _, t := range ts {
+		if t.Filename == c.Filename && !t.Completed() {
+			d.cancel(c.Username, t.ID)
+		}
+	}
 }
 
 func (d *Downloader) remove(username, id string) {

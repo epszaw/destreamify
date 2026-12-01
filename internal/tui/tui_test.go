@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,20 +95,41 @@ func TestReport(t *testing.T) {
 
 // hint returns how the help window lists key k: "" when it is not listed,
 // else its description, with "off: " in front when it does nothing now.
+// The lines under enter have no key and are found by their text.
 func hint(m tea.Model, k string) string {
 	for _, g := range m.(Model).helpGroups() {
 		for _, h := range g.keys {
-			if h.keys == k && !h.on {
-				return "off: " + h.desc
-			} else if h.keys == k {
-				return h.desc
+			if h.keys != k && (h.keys != "" || h.desc != k) {
+				continue
 			}
+			if !h.on {
+				return "off: " + h.desc
+			}
+			return h.desc
 		}
 	}
 	return ""
 }
 
 func key(r rune) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
+
+var enterKey = tea.KeyMsg{Type: tea.KeyEnter}
+
+// runCmd runs cmd and the commands of a batch, returning their messages.
+func runCmd(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if b, ok := msg.(tea.BatchMsg); ok {
+		var msgs []tea.Msg
+		for _, c := range b {
+			msgs = append(msgs, runCmd(c)...)
+		}
+		return msgs
+	}
+	return []tea.Msg{msg}
+}
 
 func TestFilter(t *testing.T) {
 	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four", "E - Five", "F - Six"}, nil)
@@ -174,14 +196,14 @@ func TestRetry(t *testing.T) {
 	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit · ? - help") {
 		t.Errorf("status line:\n%s", v)
 	}
-	if h := hint(m, "r"); h != "retry failed and not found tracks" {
-		t.Errorf("r hint: %q", h)
+	if h := hint(m, "enter"); h != "act on all tracks:" {
+		t.Errorf("enter hint: %q", h)
 	}
-	m, cmd := m.Update(key('r'))
+	m, cmd := m.Update(enterKey)
 	if cmd == nil {
-		t.Fatal("r should return a command")
+		t.Fatal("enter should return a command")
 	}
-	cmd()
+	runCmd(cmd)
 	if rows := <-got; len(rows) != 2 || rows[0] != 1 || rows[1] != 2 {
 		t.Errorf("retried rows %v", rows)
 	}
@@ -190,11 +212,14 @@ func TestRetry(t *testing.T) {
 		t.Errorf("rows not queued / still finished: %+v", mm.rows)
 	}
 	v := ansi.Strip(m.View())
-	if !strings.Contains(v, "q - stop") || !strings.HasPrefix(hint(m, "r"), "off: ") {
-		t.Errorf("status line after retry:\n%s\nr: %q", v, hint(m, "r"))
+	if !strings.Contains(v, "q - stop") || !strings.HasPrefix(hint(m, "enter"), "off: ") {
+		t.Errorf("status line after retry:\n%s\nenter: %q", v, hint(m, "enter"))
+	}
+	if _, cmd := m.Update(enterKey); cmd != nil {
+		t.Error("nothing left to retry: enter should do nothing")
 	}
 	if _, cmd := m.Update(key('r')); cmd != nil {
-		t.Error("nothing left to retry: r should do nothing")
+		t.Error("r is no longer a key")
 	}
 }
 
@@ -265,8 +290,10 @@ func TestFooterAtBottom(t *testing.T) {
 
 func TestIncludeReview(t *testing.T) {
 	got := make(chan []int, 1)
+	retried := make(chan []int, 1)
 	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three"}, nil).
-		WithIncludeReview(false, func(rows []int, _ bool) { got <- rows })
+		WithIncludeReview(func(rows []int) { got <- rows }).
+		WithRetry(func(rows []int) { retried <- rows })
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
 	for _, u := range []Update{
 		{Row: 0, Phase: Done}, {Row: 1, Phase: Review, Note: "uncertain match 0.70 (--include-review)"}, {Row: 2, Phase: NotFound},
@@ -274,37 +301,25 @@ func TestIncludeReview(t *testing.T) {
 		m, _ = m.Update(u)
 	}
 	m, _ = m.Update(Finished{})
-	if h := hint(m, "i"); h != "download uncertain matches, now and later" {
-		t.Errorf("i hint: %q", h)
+	if h := hint(m, "  uncertain match → download"); h == "" || strings.HasPrefix(h, "off: ") {
+		t.Errorf("include hint: %q", h)
 	}
-	m, cmd := m.Update(key('i'))
-	if cmd == nil {
-		t.Fatal("i should return a command")
-	}
-	cmd().(tea.BatchMsg)[0]() // the include call; [1] is the flash timer
+	// Without a selection enter downloads the uncertain match and retries the
+	// not found track, each by its state.
+	m, cmd := m.Update(enterKey)
+	runCmd(cmd)
 	if rows := <-got; len(rows) != 1 || rows[0] != 1 {
 		t.Errorf("included rows %v", rows)
 	}
+	if rows := <-retried; len(rows) != 1 || rows[0] != 2 {
+		t.Errorf("retried rows %v", rows)
+	}
 	mm := m.(Model)
-	if mm.rows[1].phase != Waiting || mm.rows[1].note != "download queued" || !mm.end.IsZero() || !mm.includeOn {
-		t.Errorf("after i: %+v", mm)
+	if mm.rows[1].phase != Waiting || mm.rows[1].note != "download queued" || mm.rows[2].note != "retry queued" || !mm.end.IsZero() {
+		t.Errorf("after enter: %+v", mm.rows)
 	}
-	v := ansi.Strip(m.View())
-	if !strings.Contains(v, "uncertain matches are downloaded now") || !strings.HasPrefix(hint(m, "i"), "off: ") {
-		t.Errorf("status line after i:\n%s", v)
-	}
-	if _, cmd := m.Update(key('i')); cmd != nil {
-		t.Error("already on and nothing to include: i should do nothing")
-	}
-	m, _ = m.Update(flashExpired{mm.flashID})
-	if v := ansi.Strip(m.View()); strings.Contains(v, "downloaded now") {
-		t.Errorf("flash not cleared:\n%s", v)
-	}
-
-	// --include-review: no hint
-	var on tea.Model = New([]string{"A - One"}, nil).WithIncludeReview(true, func([]int, bool) {})
-	if h := hint(on, "i"); !strings.HasPrefix(h, "off: ") {
-		t.Errorf("hint with --include-review: %q", h)
+	if _, cmd := m.Update(enterKey); cmd != nil {
+		t.Error("nothing to include: enter should do nothing")
 	}
 }
 
@@ -367,20 +382,25 @@ func TestSkip(t *testing.T) {
 	var m tea.Model = New([]string{"A - One", "B - Two"}, nil).WithSkip(func([]int) int { calls++; return 1 })
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
 	m, _ = m.Update(Update{Row: 1, Phase: Downloading, Note: "requesting from x"})
-	if h := hint(m, "s"); !strings.HasPrefix(h, "off: ") {
-		t.Errorf("hint without queued rows: %q", h)
-	}
 	m, _ = m.Update(Update{Row: 0, Phase: Downloading, Queued: true, Note: "queued at peer (1/3) · next peer in 9:59"})
-	if h := hint(m, "s"); h != "stop waiting in peer queues, try other peers" {
-		t.Errorf("s hint: %q", h)
+	// Peer queues are left only for chosen tracks, not for all.
+	if h := hint(m, "  queued at a peer → try other peers"); h != "" {
+		t.Errorf("skip hint without a selection: %q", h)
 	}
-	_, cmd := m.Update(key('s'))
+	if _, cmd := m.Update(enterKey); cmd != nil {
+		t.Error("enter without a selection should not skip peer queues")
+	}
+	m, _ = m.Update(key('j')) // A, queued
+	if h := hint(m, "  queued at a peer → try other peers"); h == "" || strings.HasPrefix(h, "off: ") {
+		t.Errorf("skip hint: %q", h)
+	}
+	_, cmd := m.Update(enterKey)
 	if cmd == nil {
-		t.Fatal("s should return a command")
+		t.Fatal("enter should return a command")
 	}
 	m, _ = m.Update(cmd())
 	if v := ansi.Strip(m.View()); calls != 1 || !strings.Contains(v, "skipped 1 queued download, trying the next peer") {
-		t.Errorf("after s (calls %d):\n%s", calls, v)
+		t.Errorf("after enter (calls %d):\n%s", calls, v)
 	}
 	m, _ = m.Update(skippedMsg{0})
 	if v := ansi.Strip(m.View()); !strings.Contains(v, "nothing is queued at a peer") {
@@ -482,12 +502,7 @@ func TestSelect(t *testing.T) {
 		"A - One", "B - Two", "C - Three", "D - Four", "E - Five", "F - Six",
 	}, nil).
 		WithRetry(func(rows []int) { retried <- rows }).
-		WithIncludeReview(false, func(rows []int, all bool) {
-			if all {
-				t.Error("i on a selected row must not include every uncertain match")
-			}
-			included <- rows
-		}).
+		WithIncludeReview(func(rows []int) { included <- rows }).
 		WithSkip(func(rows []int) int { skipped <- rows; return len(rows) })
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 6}) // 3 rows on screen
 	for _, u := range []Update{
@@ -497,11 +512,7 @@ func TestSelect(t *testing.T) {
 		m, _ = m.Update(u)
 	}
 	sel := func() int { return m.(Model).sel }
-	run := func(cmd tea.Cmd) {
-		if cmd != nil {
-			cmd()
-		}
-	}
+	run := func(cmd tea.Cmd) { runCmd(cmd) }
 
 	m, _ = m.Update(key('j')) // first move selects the top row on screen
 	if sel() != 0 {
@@ -511,18 +522,18 @@ func TestSelect(t *testing.T) {
 	if !strings.Contains(v[len(v)-1], "track 1 selected · esc - clear") {
 		t.Errorf("status line for a failed row:\n%s", v[len(v)-1])
 	}
-	if r, s, i := hint(m, "r"), hint(m, "s"), hint(m, "i"); r != "retry this track" ||
-		!strings.HasPrefix(s, "off: ") || !strings.HasPrefix(i, "off: ") {
-		t.Errorf("hints for a failed row: r %q, s %q, i %q", r, s, i)
+	if e, r, s := hint(m, "enter"), hint(m, "  failed / not found → search again"), hint(m, "  queued at a peer → try other peers"); e != "act on each track by its state:" ||
+		strings.HasPrefix(r, "off: ") || !strings.HasPrefix(s, "off: ") {
+		t.Errorf("hints for a failed row: enter %q, retry %q, skip %q", e, r, s)
 	}
-	// r retries only the selected row.
-	m, cmd := m.Update(key('r'))
+	// enter on a failed row retries only that row.
+	m, cmd := m.Update(enterKey)
 	run(cmd)
 	if rows := <-retried; len(rows) != 1 || rows[0] != 0 {
-		t.Errorf("r: %v", rows)
+		t.Errorf("enter on failed: %v", rows)
 	}
 	if m.(Model).rows[4].phase != Failed {
-		t.Error("r touched an unselected row")
+		t.Error("enter touched an unselected row")
 	}
 
 	// j moves down and scrolls; k moves up.
@@ -532,33 +543,30 @@ func TestSelect(t *testing.T) {
 	if sel() != 3 || m.(Model).offset != 1 {
 		t.Errorf("jjj: sel %d offset %d", sel(), m.(Model).offset)
 	}
-	// s skips only the selected row.
-	m, cmd = m.Update(key('s'))
+	// enter on a row queued at a peer skips only that row.
+	m, cmd = m.Update(enterKey)
 	run(cmd)
 	if rows := <-skipped; len(rows) != 1 || rows[0] != 3 {
-		t.Errorf("s: %v", rows)
+		t.Errorf("enter on queued: %v", rows)
 	}
 	m, _ = m.Update(key('k'))
 	if sel() != 2 {
 		t.Errorf("k: sel %d", sel())
 	}
-	// i downloads only the selected uncertain match.
-	m, cmd = m.Update(key('i'))
+	// enter on an uncertain match downloads only that row.
+	m, cmd = m.Update(enterKey)
 	run(cmd)
 	if rows := <-included; len(rows) != 1 || rows[0] != 2 {
-		t.Errorf("i: %v", rows)
+		t.Errorf("enter on review: %v", rows)
 	}
-	if m.(Model).includeOn {
-		t.Error("i on a selected row should not switch on --include-review")
-	}
-	// An action that does not fit the selected row says so and does nothing.
+	// enter on a done row says so and does nothing.
 	m, _ = m.Update(key('k')) // B - Two, done
-	if m, cmd = m.Update(key('r')); cmd == nil || !strings.Contains(m.(Model).flash, "has not failed") {
-		t.Errorf("r on a done row: flash %q", m.(Model).flash)
+	if m, cmd = m.Update(enterKey); cmd == nil || !strings.Contains(m.(Model).flash, "nothing to do for the selected track") {
+		t.Errorf("enter on a done row: flash %q", m.(Model).flash)
 	}
 	select {
 	case rows := <-retried:
-		t.Errorf("r on a done row retried %v", rows)
+		t.Errorf("enter on a done row retried %v", rows)
 	default:
 	}
 
@@ -600,11 +608,17 @@ func TestSelect(t *testing.T) {
 	if m.(Model).query != "" || m.(Model).stopping {
 		t.Errorf("second esc: query %q stopping %v", m.(Model).query, m.(Model).stopping)
 	}
-	// Without a selection, r retries every failed row again.
-	m, cmd = m.Update(key('r'))
+	// Without a selection, enter retries every failed row again but leaves
+	// the peer queues alone.
+	m, cmd = m.Update(enterKey)
 	run(cmd)
 	if rows := <-retried; len(rows) != 2 || rows[0] != 4 || rows[1] != 5 {
-		t.Errorf("r without selection: %v", rows)
+		t.Errorf("enter without selection: %v", rows)
+	}
+	select {
+	case rows := <-skipped:
+		t.Errorf("enter without selection skipped %v", rows)
+	default:
 	}
 
 	// A selected row that leaves the status filter is unselected.
@@ -640,7 +654,7 @@ func TestHelp(t *testing.T) {
 			t.Errorf("line too wide (%d): %q", w, l)
 		}
 	}
-	for _, want := range []string{"Keys", "j/k", "select a track", "tab/⇧tab", "r", "retry failed and not found tracks", "open the log ~/logs.txt", "? or esc - close"} {
+	for _, want := range []string{"Keys", "j/k", "select a track", "tab/⇧tab", "^u/^d", "enter", "act on all tracks:", "failed / not found → search again", "open the log ~/logs.txt", "? or esc - close"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("help misses %q", want)
 		}
@@ -649,9 +663,9 @@ func TestHelp(t *testing.T) {
 		t.Error("help lists keys of features that are not set up")
 	}
 	// Keys do nothing while the help is open, except closing it.
-	m, cmd := m.Update(key('r'))
+	m, cmd := m.Update(enterKey)
 	if cmd != nil || m.(Model).rows[1].phase != Failed {
-		t.Error("r acted behind the help window")
+		t.Error("enter acted behind the help window")
 	}
 	m, cmd = m.Update(key('q'))
 	if cmd != nil || m.(Model).help || m.(Model).stopping {
@@ -674,5 +688,160 @@ func TestHelp(t *testing.T) {
 	m, _ = m.Update(key('?'))
 	if mm := m.(Model); mm.help || mm.query != "?" {
 		t.Errorf("? while typing: help %v, query %q", mm.help, mm.query)
+	}
+}
+
+func TestMark(t *testing.T) {
+	retried := make(chan []int, 1)
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four"}, nil).
+		WithRetry(func(rows []int) { retried <- rows })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 10})
+	for _, u := range []Update{{Row: 0, Phase: Failed}, {Row: 1, Phase: Done}, {Row: 2, Phase: NotFound}, {Row: 3, Phase: Failed}} {
+		m, _ = m.Update(u)
+	}
+	space := tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+	before := m
+	m, _ = m.Update(space) // no selection: selects the top row and marks it
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(space) // B: done, marked anyway
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(space)
+	m, _ = m.Update(space) // C: marked and unmarked again
+	if got := m.(Model).markedRows(); len(got) != 2 || got[0] != 0 || got[1] != 1 {
+		t.Fatalf("marked %v", got)
+	}
+	if len(before.(Model).markedRows()) != 0 {
+		t.Error("marking changed an earlier model")
+	}
+	v := strings.Split(ansi.Strip(m.View()), "\n")
+	if !strings.Contains(v[len(v)-1], "2 marked + track 3 · esc - clear") {
+		t.Errorf("status line: %s", v[len(v)-1])
+	}
+	if h := hint(m, "enter"); h != "act on each track by its state:" {
+		t.Errorf("enter hint: %q", h)
+	}
+	// enter acts on the marked rows and the one under the cursor (C, not
+	// found), not on the others (D).
+	m, cmd := m.Update(enterKey)
+	runCmd(cmd)
+	if rows := <-retried; len(rows) != 2 || rows[0] != 0 || rows[1] != 2 {
+		t.Errorf("enter on marked rows and the cursor: %v", rows)
+	}
+	// esc drops the marks and the selection together.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if mm := m.(Model); len(mm.markedRows()) != 0 || mm.sel != -1 || mm.stopping {
+		t.Errorf("esc: marked %v sel %d", mm.markedRows(), mm.sel)
+	}
+	// Space no longer pages.
+	if m, _ = m.Update(space); m.(Model).offset != 0 {
+		t.Error("space scrolled")
+	}
+}
+
+func TestPauseKeys(t *testing.T) {
+	paused, resumed := make(chan []int, 1), make(chan []int, 1)
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four"}, nil).
+		WithPause(func(rows []int) { paused <- rows }, func(rows []int) { resumed <- rows })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 10})
+	for _, u := range []Update{{Row: 0, Phase: Downloading}, {Row: 1, Phase: Done}, {Row: 2, Phase: Waiting}, {Row: 3, Phase: Searching}} {
+		m, _ = m.Update(u)
+	}
+	// Without a selection enter pauses nothing.
+	if _, cmd := m.Update(enterKey); cmd != nil {
+		t.Error("enter without a selection should not pause")
+	}
+	if _, cmd := m.Update(key('P')); cmd != nil {
+		t.Error("P is no longer a key")
+	}
+	// A marks every shown row; enter pauses the running and waiting ones.
+	m, _ = m.Update(key('A'))
+	if got := m.(Model).markedRows(); len(got) != 4 {
+		t.Fatalf("A marked %v", got)
+	}
+	if h := hint(m, "  waiting / running → pause"); h == "" || strings.HasPrefix(h, "off: ") {
+		t.Errorf("pause hint: %q", h)
+	}
+	m, cmd := m.Update(enterKey)
+	runCmd(cmd)
+	if rows := <-paused; len(rows) != 3 || rows[0] != 0 || rows[1] != 2 || rows[2] != 3 {
+		t.Errorf("enter: %v", rows)
+	}
+	if m.(Model).rows[0].note != "pausing…" {
+		t.Errorf("running row note %q", m.(Model).rows[0].note)
+	}
+	for _, i := range []int{0, 2, 3} {
+		m, _ = m.Update(Update{Row: i, Phase: Paused, Note: "paused"})
+	}
+	m, _ = m.Update(Finished{}) // nothing left running
+	v := ansi.Strip(m.View())
+	if !strings.Contains(v, "paused · q - quit") || !strings.Contains(v, "3 paused") || !strings.Contains(v, "Paused: 3") || !strings.Contains(v, "‖ A - One") {
+		t.Errorf("all paused:\n%s", v)
+	}
+	if m.(Model).rows[0].phase != Paused {
+		t.Error("Finished must keep paused rows")
+	}
+	// enter on the selected paused row resumes only that row.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m, _ = m.Update(key('j')) // A
+	m, cmd = m.Update(enterKey)
+	runCmd(cmd)
+	if rows := <-resumed; len(rows) != 1 || rows[0] != 0 {
+		t.Errorf("resume: %v", rows)
+	}
+	if mm := m.(Model); mm.rows[0].phase != Waiting || mm.rows[0].note != "resume queued" || !mm.end.IsZero() {
+		t.Errorf("after resume: phase %v, end %v", mm.rows[0].phase, mm.end)
+	}
+	// Without a selection enter resumes nothing.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if _, cmd = m.Update(enterKey); cmd != nil {
+		t.Error("enter without a selection should not resume")
+	}
+	if !ShowReview.match(Paused) || ShowActive.match(Paused) {
+		t.Error("paused rows should show under review, not active")
+	}
+}
+
+func TestMarkAll(t *testing.T) {
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three"}, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 10})
+	m, _ = m.Update(Update{Row: 1, Phase: Done})
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // active: A and C
+	before := m
+	m, _ = m.Update(key('A'))
+	if got := m.(Model).markedRows(); len(got) != 2 || got[0] != 0 || got[1] != 2 {
+		t.Fatalf("A marked %v, want the shown rows 0 and 2", got)
+	}
+	if len(before.(Model).markedRows()) != 0 {
+		t.Error("A changed an earlier model")
+	}
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "2 marked") {
+		t.Errorf("status:\n%s", v)
+	}
+	m, _ = m.Update(key('A')) // all shown are marked: unmark them
+	if got := m.(Model).markedRows(); len(got) != 0 {
+		t.Errorf("second A left %v marked", got)
+	}
+}
+
+func TestPageKeys(t *testing.T) {
+	titles := make([]string, 20)
+	for i := range titles {
+		titles[i] = fmt.Sprintf("A - %d", i)
+	}
+	var m tea.Model = New(titles, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 8}) // 5 rows on screen
+	for _, k := range []tea.KeyMsg{key(']'), {Type: tea.KeyCtrlD}, {Type: tea.KeyPgDown}} {
+		before := m.(Model).offset
+		m, _ = m.Update(k)
+		if got := m.(Model).offset; got != before+5 {
+			t.Errorf("%s: offset %d, want %d", k, got, before+5)
+		}
+	}
+	for _, k := range []tea.KeyMsg{key('['), {Type: tea.KeyCtrlU}, {Type: tea.KeyPgUp}} {
+		before := m.(Model).offset
+		m, _ = m.Update(k)
+		if got := m.(Model).offset; got != before-5 {
+			t.Errorf("%s: offset %d, want %d", k, got, before-5)
+		}
 	}
 }

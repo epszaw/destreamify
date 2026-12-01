@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,7 @@ type fakeSlskd struct {
 	searches  []string
 	enqueued  map[string]int              // username -> enqueue requests
 	transfers map[string][]slskd.Transfer // username -> transfers
+	deleted   []string                    // paths of DELETE /transfers/downloads requests
 }
 
 func (f *fakeSlskd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -106,6 +108,7 @@ func (f *fakeSlskd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(map[string]any{"username": user, "directories": []any{map[string]any{"directory": "x", "files": ts}}})
 	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/transfers/downloads/"):
+		f.deleted = append(f.deleted, p)
 	default:
 		f.t.Errorf("unexpected request %s %s", r.Method, r.URL)
 		w.WriteHeader(http.StatusNotFound)
@@ -274,6 +277,72 @@ func TestSkipQueued(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("download did not move on after the skip")
+	}
+}
+
+// TestPause: a download cancelled with ErrPaused cancels its transfer in slskd
+// and keeps the candidate untried; a plain cancel leaves the transfer alone.
+func TestPause(t *testing.T) {
+	for _, pause := range []bool{true, false} {
+		tmp := t.TempDir()
+		fake := &fakeSlskd{t: t, downloadsDir: filepath.Join(tmp, "downloads"), transfers: map[string][]slskd.Transfer{}}
+		srv := httptest.NewServer(fake)
+		d := &Downloader{
+			Client: slskd.New(srv.URL, ""),
+			Config: DownloadConfig{
+				DownloadsDir: fake.downloadsDir, OutputDir: filepath.Join(tmp, "library"),
+				QueueTimeout: time.Hour, StallTimeout: time.Hour, PollInterval: 10 * time.Millisecond, PerPeer: 1,
+			},
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		queued := make(chan struct{}, 1)
+		done := make(chan error, 1)
+		var cands []results.Candidate
+		go func() {
+			var err error
+			_, cands, err = d.Download(ctx, tracks.Track{Artist: "Artist", Title: "Song"},
+				[]results.Candidate{{Username: "slow", Filename: `@@s\Artist\Album\Song.flac`, Size: 10, Ext: "flac"}},
+				func(p Progress) {
+					if p.Stage == StageQueued {
+						select {
+						case queued <- struct{}{}:
+						default:
+						}
+					}
+				})
+			done <- err
+		}()
+		select {
+		case <-queued:
+		case <-time.After(5 * time.Second):
+			t.Fatal("never queued")
+		}
+		if pause {
+			cancel(ErrPaused)
+		} else {
+			cancel(nil)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("pause %v: err %v", pause, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("download did not stop")
+		}
+		if cands[0].Failed != "" {
+			t.Errorf("pause %v: candidate marked failed: %q", pause, cands[0].Failed)
+		}
+		fake.mu.Lock()
+		deleted := len(fake.deleted)
+		fake.mu.Unlock()
+		if pause && deleted == 0 {
+			t.Error("pause did not cancel the transfer in slskd")
+		}
+		if !pause && deleted != 0 {
+			t.Errorf("plain cancel removed the transfer: %v", fake.deleted)
+		}
+		srv.Close()
 	}
 }
 

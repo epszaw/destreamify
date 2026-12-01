@@ -34,10 +34,14 @@ const (
 	Failed                   // every candidate failed, or an error
 	NotFound                 // no match
 	Review                   // only an uncertain match: downloaded with --include-review
+	Paused                   // paused with enter: nothing runs until enter resumes it
 )
 
 func (p Phase) terminal() bool { return p == Done || p == Failed || p == NotFound || p == Review }
 func (p Phase) busy() bool     { return p == Searching || p == Downloading }
+
+// pausable reports whether enter can pause a track in this phase.
+func (p Phase) pausable() bool { return !p.terminal() && p != Paused }
 
 // Update changes the state of one row. Send it to the program (or Plain).
 type Update struct {
@@ -75,6 +79,7 @@ var (
 	active = lipgloss.NewStyle().Bold(true)
 
 	selectedRow = lipgloss.NewStyle().Reverse(true)
+	markedRow   = lipgloss.NewStyle().Background(lipgloss.AdaptiveColor{Light: "254", Dark: "236"}) // fainter than the cursor
 )
 
 // Filter limits the table to tracks in one state.
@@ -82,9 +87,9 @@ type Filter int
 
 const (
 	ShowAll    Filter = iota
-	ShowActive        // not finished yet: waiting, searching, found or downloading
+	ShowActive        // running or about to: waiting, searching, found or downloading
 	ShowDone
-	ShowReview // needs you: failed, not found or an uncertain match (r and i keys)
+	ShowReview // needs you: failed, not found, an uncertain match or paused (enter)
 	filterCount
 )
 
@@ -95,11 +100,11 @@ func (f Filter) String() string { return filterNames[f] }
 func (f Filter) match(p Phase) bool {
 	switch f {
 	case ShowActive:
-		return !p.terminal()
+		return !p.terminal() && p != Paused
 	case ShowDone:
 		return p == Done
 	case ShowReview:
-		return p == Failed || p == NotFound || p == Review
+		return p == Failed || p == NotFound || p == Review || p == Paused
 	}
 	return true
 }
@@ -121,15 +126,17 @@ type Model struct {
 	flash         string // short-lived message in the status line
 	flashID       int    // which flash a flashExpired message clears
 	cancel        func()
-	retry         func(rows []int)           // searches the rows again; enables the r key
-	include       func(rows []int, all bool) // downloads uncertain matches; enables the i key
-	includeOn     bool                       // uncertain matches are downloaded (--include-review or i)
-	confirmQuit   bool                       // q pressed while downloading: waiting for y / n
-	skip          func(rows []int) int       // skips downloads queued at a peer (nil rows: all); enables the s key
-	sel           int                        // selected row (index into rows), -1 for none
-	query         string                     // full-text filter on titles, set with /
-	editing       bool                       // typing the query: keys go to it
-	help          bool                       // the key help window is open
+	retry         func(rows []int)     // searches the rows again; enter on failed rows
+	include       func(rows []int)     // downloads uncertain matches; enter on review rows
+	confirmQuit   bool                 // q pressed while downloading: waiting for y / n
+	skip          func(rows []int) int // skips downloads queued at a peer; enter on queued rows
+	sel           int                  // selected row (index into rows), -1 for none
+	query         string               // full-text filter on titles, set with /
+	editing       bool                 // typing the query: keys go to it
+	help          bool                 // the key help window is open
+	marked        []bool               // rows marked with space; actions apply to them
+	pause         func(rows []int)     // pauses the rows; enter on running rows
+	resume        func(rows []int)     // resumes paused rows; enter on paused rows
 }
 
 // New builds the table. cancel is called when the user asks to stop.
@@ -163,19 +170,17 @@ func (m Model) WithLogFile(path, label string) Model {
 	return m
 }
 
-// WithRetry enables the r key: retry gets the failed and not found rows, which
+// WithRetry makes enter retry failed tracks: retry gets the failed and not found rows, which
 // are searched again. It is called from a goroutine, so it may block.
 func (m Model) WithRetry(retry func(rows []int)) Model {
 	m.retry = retry
 	return m
 }
 
-// WithIncludeReview enables the i key: include gets the review rows, which are
-// downloaded. all tells that later uncertain matches are downloaded too; it is
-// false when only the selected row is. on tells that this is already the case
-// (--include-review). include is called from a goroutine, so it may block.
-func (m Model) WithIncludeReview(on bool, include func(rows []int, all bool)) Model {
-	m.includeOn, m.include = on, include
+// WithIncludeReview makes enter download uncertain matches: include gets the
+// review rows. It is called from a goroutine, so it may block.
+func (m Model) WithIncludeReview(include func(rows []int)) Model {
+	m.include = include
 	return m
 }
 
@@ -202,26 +207,24 @@ func (m *Model) requeue(rows []int, note string) {
 	m.flash = ""
 }
 
-// WithSkip enables the s key: skip makes the downloads of rows (every download
-// when rows is nil) that wait in a peer's queue move on to their next
-// candidate, and returns how many did. It is called from a goroutine, so it
-// may block.
+// WithPause makes enter pause and resume: pause stops the work on the rows,
+// which show as paused, and resume queues them again. Both are called from a
+// goroutine, so they may block.
+func (m Model) WithPause(pause, resume func(rows []int)) Model {
+	m.pause, m.resume = pause, resume
+	return m
+}
+
+// WithSkip makes enter skip peer queues: skip makes the downloads of rows
+// (every download when rows is nil) that wait in a peer's queue move on to
+// their next candidate, and returns how many did. It is called from a
+// goroutine, so it may block.
 func (m Model) WithSkip(skip func(rows []int) int) Model {
 	m.skip = skip
 	return m
 }
 
 type skippedMsg struct{ n int }
-
-func (m Model) queuedRows() int {
-	n := 0
-	for _, r := range m.rows {
-		if r.phase == Downloading && r.queued {
-			n++
-		}
-	}
-	return n
-}
 
 // quit stops the work on the first call and closes the table on the second, or
 // at once when the work is over.
@@ -236,16 +239,141 @@ func (m Model) quit() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// retryable returns the rows that r would retry.
-func (m Model) retryable() []int {
+// targets returns the rows that pass keep among the rows an action applies
+// to: the chosen rows (marked and under the cursor), else every row. scoped
+// tells that the action is limited to the chosen rows.
+func (m Model) targets(keep func(row) bool) (rows []int, scoped bool) {
+	scope := m.chosen()
+	scoped = len(scope) > 0
+	if !scoped {
+		for i := range m.rows {
+			scope = append(scope, i)
+		}
+	}
+	for _, i := range scope {
+		if keep(m.rows[i]) {
+			rows = append(rows, i)
+		}
+	}
+	return rows, scoped
+}
+
+// chosen returns the marked rows and the row under the cursor, in order.
+func (m Model) chosen() []int {
+	rows := m.markedRows()
+	if sel := m.selected(); sel >= 0 && !slices.Contains(rows, sel) {
+		rows = append(rows, sel)
+		slices.Sort(rows)
+	}
+	return rows
+}
+
+func (m Model) markedRows() []int {
 	var rows []int
-	for i, r := range m.rows {
-		if r.phase == Failed || r.phase == NotFound {
+	for i, on := range m.marked {
+		if on {
 			rows = append(rows, i)
 		}
 	}
 	return rows
 }
+
+// scoped reports whether actions apply to the chosen rows rather than to all
+// rows.
+func (m Model) scoped() bool { return len(m.chosen()) > 0 }
+
+// action is what enter does for a row, chosen by its state.
+type action int
+
+const (
+	noAction  action = iota
+	doRetry          // failed or not found: search again
+	doInclude        // uncertain match: download it
+	doResume         // paused: queue it again
+	doSkip           // waiting in a peer's queue: try the next peer
+	doPause          // waiting, searching or downloading: pause it
+)
+
+// actionFor returns what enter does for r. Resuming, leaving a peer's queue
+// and pausing are only done for the chosen rows (scoped): on all rows enter
+// only retries and downloads uncertain matches.
+func (m Model) actionFor(r row, scoped bool) action {
+	if m.stopping {
+		return noAction
+	}
+	switch {
+	case retryable(r) && m.retry != nil:
+		return doRetry
+	case r.phase == Review && m.include != nil:
+		return doInclude
+	case scoped && r.phase == Paused && m.resume != nil:
+		return doResume
+	case scoped && skippable(r) && m.skip != nil && m.end.IsZero():
+		return doSkip
+	case scoped && pausable(r) && m.pause != nil && m.end.IsZero():
+		return doPause
+	}
+	return noAction
+}
+
+// enterRows groups the rows enter applies to by action.
+func (m Model) enterRows() (by map[action][]int, scoped bool) {
+	scoped = m.scoped()
+	rows, _ := m.targets(func(r row) bool { return m.actionFor(r, scoped) != noAction })
+	by = map[action][]int{}
+	for _, i := range rows {
+		a := m.actionFor(m.rows[i], scoped)
+		by[a] = append(by[a], i)
+	}
+	return by, scoped
+}
+
+// enter does the next step for each target row: retries failed and not found
+// tracks, downloads uncertain matches, resumes paused tracks, moves downloads
+// queued at a peer on to the next peer and pauses the others that run.
+func (m Model) enter() (tea.Model, tea.Cmd) {
+	by, scoped := m.enterRows()
+	if len(by) == 0 {
+		if scoped && !m.stopping {
+			return m, m.setFlash("enter: nothing to do for the selected track(s)")
+		}
+		return m, nil
+	}
+	var cmds []tea.Cmd
+	if rows := by[doRetry]; len(rows) > 0 {
+		m.requeue(rows, "retry queued")
+		retry := m.retry
+		cmds = append(cmds, func() tea.Msg { retry(rows); return nil })
+	}
+	if rows := by[doInclude]; len(rows) > 0 {
+		m.requeue(rows, "download queued")
+		include := m.include
+		cmds = append(cmds, func() tea.Msg { include(rows); return nil })
+	}
+	if rows := by[doResume]; len(rows) > 0 {
+		m.requeue(rows, "resume queued")
+		resume := m.resume
+		cmds = append(cmds, func() tea.Msg { resume(rows); return nil })
+	}
+	if rows := by[doSkip]; len(rows) > 0 {
+		skip := m.skip
+		cmds = append(cmds, func() tea.Msg { return skippedMsg{skip(rows)} })
+	}
+	if rows := by[doPause]; len(rows) > 0 {
+		for _, i := range rows {
+			if m.rows[i].phase.busy() {
+				m.rows[i].note = "pausing…"
+			}
+		}
+		pause := m.pause
+		cmds = append(cmds, func() tea.Msg { pause(rows); return nil })
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func retryable(r row) bool { return r.phase == Failed || r.phase == NotFound }
+func skippable(r row) bool { return r.phase == Downloading && r.queued }
+func pausable(r row) bool  { return r.phase.pausable() }
 
 // openPath opens a folder in the file manager or a file in its default app;
 // a var for tests.
@@ -332,9 +460,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.moveCursor(-1)
 		case "down", "j":
 			m.moveCursor(1)
-		case "[", "pgup":
+		case "[", "ctrl+u", "pgup":
 			m.page(-1)
-		case "]", "pgdown", " ":
+		case "]", "ctrl+d", "pgdown":
 			m.page(1)
 		case "home", "g":
 			m.jump(false)
@@ -344,60 +472,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setFilter((m.filter + 1) % filterCount)
 		case "shift+tab":
 			m.setFilter((m.filter + filterCount - 1) % filterCount)
-		case "r":
-			if m.retry == nil || m.stopping {
-				break
-			}
-			rows := m.retryable()
-			if sel := m.selected(); sel >= 0 {
-				if p := m.rows[sel].phase; p != Failed && p != NotFound {
-					return m, m.setFlash("r: the selected track has not failed")
-				}
-				rows = []int{sel}
-			}
-			if len(rows) == 0 {
-				break
-			}
-			m.requeue(rows, "retry queued")
-			retry := m.retry
-			return m, func() tea.Msg { retry(rows); return nil }
-		case "s":
-			if m.skip == nil || m.stopping || !m.end.IsZero() {
-				break
-			}
-			var rows []int
-			if sel := m.selected(); sel >= 0 {
-				if r := m.rows[sel]; r.phase != Downloading || !r.queued {
-					return m, m.setFlash("s: the selected track is not queued at a peer")
-				}
-				rows = []int{sel}
-			}
-			skip := m.skip
-			return m, func() tea.Msg { return skippedMsg{skip(rows)} }
-		case "i":
-			if m.include == nil || m.stopping {
-				break
-			}
-			if sel := m.selected(); sel >= 0 {
-				if m.rows[sel].phase != Review {
-					return m, m.setFlash("i: the selected track is not an uncertain match")
-				}
-				rows := []int{sel}
-				m.requeue(rows, "download queued")
-				include := m.include
-				return m, func() tea.Msg { include(rows, false); return nil }
-			}
-			rows := m.rowsIn(Review)
-			if m.includeOn && len(rows) == 0 {
-				break
-			}
-			m.requeue(rows, "download queued")
-			m.includeOn = true
-			include := m.include
-			return m, tea.Batch(
-				func() tea.Msg { include(rows, true); return nil },
-				m.setFlash("uncertain matches are downloaded now"),
-			)
+		case " ":
+			m.toggleMark()
+		case "A":
+			m.markAll()
+		case "enter":
+			return m.enter()
 		case "o":
 			if m.outputDir != "" {
 				return m, openCmd(m.outputDir, true)
@@ -407,8 +487,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, openCmd(m.logFile, false)
 			}
 		case "q", "esc":
-			if msg.String() == "esc" && m.sel >= 0 {
-				m.sel = -1
+			if msg.String() == "esc" && (m.sel >= 0 || len(m.markedRows()) > 0) {
+				m.sel, m.marked = -1, nil
 				break
 			}
 			if msg.String() == "esc" && m.query != "" {
@@ -450,7 +530,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case Finished:
 		m.end, m.interrupted = time.Now(), msg.Interrupted || m.stopping
 		for i := range m.rows {
-			if !m.rows[i].phase.terminal() && m.rows[i].phase != Waiting {
+			if !m.rows[i].phase.terminal() && m.rows[i].phase != Waiting && m.rows[i].phase != Paused {
 				m.rows[i].phase, m.rows[i].note, m.rows[i].bar = Waiting, "interrupted", false
 			}
 		}
@@ -548,6 +628,40 @@ func (m *Model) moveCursor(d int) {
 	pos = max(0, min(pos, len(vis)-1))
 	m.sel = vis[pos]
 	m.reveal(pos)
+}
+
+// toggleMark marks or unmarks the selected row; with no selection it selects
+// the top row on screen first.
+func (m *Model) toggleMark() {
+	if m.selected() < 0 {
+		m.moveCursor(1)
+	}
+	sel := m.selected()
+	if sel < 0 {
+		return
+	}
+	marked := make([]bool, len(m.rows)) // a copy: earlier models keep theirs
+	copy(marked, m.marked)
+	marked[sel] = !marked[sel]
+	m.marked = marked
+}
+
+// markAll marks every shown row, or unmarks them when all are marked already.
+func (m *Model) markAll() {
+	vis := m.visible()
+	if len(vis) == 0 {
+		return
+	}
+	marked := make([]bool, len(m.rows)) // a copy: earlier models keep theirs
+	copy(marked, m.marked)
+	all := true
+	for _, i := range vis {
+		all = all && marked[i]
+	}
+	for _, i := range vis {
+		marked[i] = !all
+	}
+	m.marked = marked
 }
 
 // page scrolls by a screen, moving the selection along if there is one.
@@ -696,6 +810,8 @@ func (m Model) statusLine(n, h int) string {
 	switch {
 	case !m.end.IsZero() && m.interrupted:
 		parts = append(parts, "stopped — run again to continue", "q - quit")
+	case !m.end.IsZero() && len(m.rowsIn(Paused)) > 0:
+		parts = append(parts, "paused", "q - quit")
 	case !m.end.IsZero():
 		parts = append(parts, "finished", "q - quit")
 	case m.stopping:
@@ -712,10 +828,19 @@ func (m Model) statusLine(n, h int) string {
 	if m.query != "" {
 		parts = append(parts, dim.Render("search: ")+active.Render(fmt.Sprintf("%q", m.query)))
 	}
-	if sel := m.selected(); sel >= 0 {
+	if n := len(m.rowsIn(Paused)); n > 0 {
+		parts = append(parts, yellow.Render(fmt.Sprintf("%d paused", n)))
+	}
+	marked, sel := m.markedRows(), m.selected()
+	switch {
+	case len(marked) > 0 && sel >= 0 && !slices.Contains(marked, sel):
+		parts = append(parts, dim.Render(fmt.Sprintf("%d marked + track %d", len(marked), sel+1)))
+	case len(marked) > 0:
+		parts = append(parts, dim.Render(fmt.Sprintf("%d marked", len(marked))))
+	case sel >= 0:
 		parts = append(parts, dim.Render(fmt.Sprintf("track %d selected", sel+1)))
 	}
-	if m.query != "" || m.selected() >= 0 {
+	if m.query != "" || m.selected() >= 0 || len(m.markedRows()) > 0 {
 		parts = append(parts, dim.Render("esc - clear"))
 	}
 	if n > h {
@@ -723,39 +848,6 @@ func (m Model) statusLine(n, h int) string {
 	}
 	parts = append(parts, dim.Render("? - help"))
 	return strings.Join(parts, dim.Render(" · "))
-}
-
-// canRetry, canSkip and canInclude tell whether r, s and i do something now:
-// for the selected track, or for all tracks when none is selected.
-func (m Model) canRetry() bool {
-	if m.retry == nil || m.stopping {
-		return false
-	}
-	if sel := m.selected(); sel >= 0 {
-		p := m.rows[sel].phase
-		return p == Failed || p == NotFound
-	}
-	return len(m.retryable()) > 0
-}
-
-func (m Model) canSkip() bool {
-	if m.skip == nil || m.stopping || !m.end.IsZero() {
-		return false
-	}
-	if sel := m.selected(); sel >= 0 {
-		return m.rows[sel].phase == Downloading && m.rows[sel].queued
-	}
-	return m.queuedRows() > 0
-}
-
-func (m Model) canInclude() bool {
-	if m.include == nil || m.stopping {
-		return false
-	}
-	if sel := m.selected(); sel >= 0 {
-		return m.rows[sel].phase == Review
-	}
-	return !m.includeOn || len(m.rowsIn(Review)) > 0
 }
 
 type helpKey struct {
@@ -781,39 +873,52 @@ func (m Model) helpGroups() []helpGroup {
 	}
 	nav := helpGroup{"Move", []helpKey{
 		{"↑/↓ j/k", "select a track", len(m.visible()) > 0},
+		{"space", "mark / unmark the track, to act on several", len(m.visible()) > 0},
+		{"A", "mark all shown tracks (again: unmark them)", len(m.visible()) > 0},
 		{"g/G", "first / last track", len(m.visible()) > 0},
-		{"[/]", "page up / down (also PgUp/PgDn)", true},
-		{"esc", "unselect, then clear the search", sel || m.query != ""},
+		{"[/] ^u/^d", "page up / down (also PgUp/PgDn)", true},
+		{"esc", "unmark and unselect, then clear the search", sel || len(m.markedRows()) > 0 || m.query != ""},
 	}}
 	show := helpGroup{"Show", []helpKey{
 		{"/", "search titles (enter keeps, esc clears)", true},
 		{"tab/⇧tab", "filter: " + strings.Join(filters, " · "), true},
 	}}
-	title := "On all tracks (select one to act on it only)"
-	if sel {
-		title = fmt.Sprintf("On track %d (esc - all tracks)", m.selected()+1)
+	chosen := m.chosen()
+	title := "On all tracks, or the marked ones and the cursor"
+	switch {
+	case len(chosen) > 1:
+		title = fmt.Sprintf("On %d chosen tracks (esc - all tracks)", len(chosen))
+		sel = true
+	case len(chosen) == 1:
+		title = fmt.Sprintf("On track %d (esc - all tracks)", chosen[0]+1)
+		sel = true
 	}
 	act := helpGroup{title: title}
-	if m.retry != nil {
-		d := "retry failed and not found tracks"
-		if sel {
-			d = "retry this track"
-		}
-		act.keys = append(act.keys, helpKey{"r", d, m.canRetry()})
+	by, _ := m.enterRows()
+	steps := []struct {
+		a    action
+		set  bool
+		desc string
+	}{
+		{doRetry, m.retry != nil, "failed / not found → search again"},
+		{doInclude, m.include != nil, "uncertain match → download"},
+		{doResume, m.resume != nil && sel, "paused → resume"},
+		{doSkip, m.skip != nil && sel, "queued at a peer → try other peers"},
+		{doPause, m.pause != nil && sel, "waiting / running → pause"},
 	}
-	if m.include != nil {
-		d := "download uncertain matches, now and later"
-		if sel {
-			d = "download this uncertain match"
+	var lines []helpKey
+	for _, st := range steps {
+		if st.set {
+			lines = append(lines, helpKey{"", "  " + st.desc, len(by[st.a]) > 0})
 		}
-		act.keys = append(act.keys, helpKey{"i", d, m.canInclude()})
 	}
-	if m.skip != nil {
-		d := "stop waiting in peer queues, try other peers"
+	if len(lines) > 0 {
+		d := "act on all tracks:"
 		if sel {
-			d = "stop waiting in this peer's queue"
+			d = "act on each track by its state:"
 		}
-		act.keys = append(act.keys, helpKey{"s", d, m.canSkip()})
+		act.keys = append(act.keys, helpKey{"enter", d, len(by) > 0})
+		act.keys = append(act.keys, lines...)
 	}
 	other := helpGroup{title: "Other"}
 	if m.outputDir != "" {
@@ -879,8 +984,11 @@ func (m Model) phases() []Phase {
 
 func (m Model) renderRow(i, idxW, w int) string {
 	line := m.rowLine(i, idxW, w)
-	if i == m.sel {
+	switch {
+	case i == m.sel:
 		return selectedRow.Render(runewidth.FillRight(ansi.Strip(line), w))
+	case i < len(m.marked) && m.marked[i]:
+		return markedRow.Render(runewidth.FillRight(ansi.Strip(line), w))
 	}
 	return line
 }
@@ -901,6 +1009,8 @@ func (m Model) rowLine(i, idxW, w int) string {
 		icon = yellow.Render("?")
 	case r.phase == Found:
 		icon = cyan.Render("•")
+	case r.phase == Paused:
+		icon = yellow.Render("‖")
 	default:
 		icon = dim.Render("·")
 	}
@@ -976,9 +1086,11 @@ func (m Model) Report(w io.Writer) {
 
 // Summary is the footer line: totals and elapsed time.
 func Summary(phases []Phase, elapsed time.Duration) string {
-	var done, failed, review, missing int
+	var done, failed, review, missing, paused int
 	for _, p := range phases {
 		switch p {
+		case Paused:
+			paused++
 		case Done:
 			done++
 		case Failed:
@@ -989,8 +1101,12 @@ func Summary(phases []Phase, elapsed time.Duration) string {
 			missing++
 		}
 	}
-	return fmt.Sprintf("Total: %d/%d, Downloaded: %d, Failed: %d, Review: %d, Not found: %d, Time elapsed: %s",
-		done+failed+review+missing, len(phases), done, failed, review, missing, clock(elapsed))
+	s := fmt.Sprintf("Total: %d/%d, Downloaded: %d, Failed: %d, Review: %d, Not found: %d",
+		done+failed+review+missing, len(phases), done, failed, review, missing)
+	if paused > 0 {
+		s += fmt.Sprintf(", Paused: %d", paused)
+	}
+	return s + ", Time elapsed: " + clock(elapsed)
 }
 
 func clock(d time.Duration) string {

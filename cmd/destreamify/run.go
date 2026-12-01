@@ -83,8 +83,17 @@ type runner struct {
 	closed   bool
 
 	// withReview: download uncertain matches too. Starts as --include-review,
-	// turned on during the run with the i key.
+	// set once at the start.
 	withReview atomic.Bool
+
+	// Pausing with P and R in the table, guarded by mu. A paused row that is
+	// still queued is parked when a worker takes it; a running one has its job
+	// context cancelled with pipeline.ErrPaused and is parked when it stops.
+	// Parked jobs are not counted in pending.
+	live    map[int]bool // queued or running
+	paused  map[int]bool
+	parked  map[int]dlJob // nil cands: search again
+	running map[int]context.CancelCauseFunc
 }
 
 func newRunner(g *globalFlags, o runOptions, formats pipeline.Formats, store *results.Store, logger *log.Logger, client *slskd.Client) *runner {
@@ -119,6 +128,8 @@ func newRunner(g *globalFlags, o runOptions, formats pipeline.Formats, store *re
 		},
 	}
 	r.withReview.Store(o.includeReview)
+	r.live, r.paused, r.parked = map[int]bool{}, map[int]bool{}, map[int]dlJob{}
+	r.running = map[int]context.CancelCauseFunc{}
 	return r
 }
 
@@ -271,7 +282,8 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 			WithOutputDir(o.output).
 			WithLogFile(o.logsFile, tildePath(o.logsFile)).
 			WithRetry(func(rows []int) { r.retry(ctx, rows) }).
-			WithIncludeReview(o.includeReview, func(rows []int, all bool) { r.includeReview(ctx, rows, all) }).
+			WithIncludeReview(func(rows []int) { r.includeReview(ctx, rows) }).
+			WithPause(r.pause, r.resume).
 			WithSkip(func(rows []int) int {
 				keys := make([]string, len(rows))
 				for k, i := range rows {
@@ -387,9 +399,9 @@ func (r *runner) work(ctx context.Context) {
 		r.send(it.init)
 		switch it.plan {
 		case planSearch:
-			initial = append(initial, func() { r.searchQ <- i })
+			initial = append(initial, func() { r.queueSearch(i) })
 		case planDownload:
-			initial = append(initial, func() { r.dlQ <- dlJob{row: i, cands: it.cands} })
+			initial = append(initial, func() { r.queueDownload(dlJob{row: i, cands: it.cands}) })
 		}
 	}
 	r.add(len(initial) + 1) // +1 holds the queues open while they are filled
@@ -412,8 +424,11 @@ func (r *runner) work(ctx context.Context) {
 			defer wg.Done()
 			for i := range r.searchQ {
 				if ctx.Err() == nil {
-					if job, ok := r.search(ctx, i); ok && r.add(1) {
-						r.dlQ <- job
+					if jctx, ok := r.begin(ctx, dlJob{row: i}); ok {
+						job, found := r.search(jctx, i)
+						if !r.finish(ctx, jctx, dlJob{row: i}, found) && found && r.add(1) {
+							r.dlQ <- job // still live: finish kept it
+						}
 					}
 				}
 				r.done(ctx)
@@ -426,7 +441,10 @@ func (r *runner) work(ctx context.Context) {
 			defer wg.Done()
 			for j := range r.dlQ {
 				if ctx.Err() == nil {
-					r.download(ctx, j)
+					if jctx, ok := r.begin(ctx, j); ok {
+						cands := r.download(jctx, j)
+						r.finish(ctx, jctx, dlJob{row: j.row, cands: cands}, false)
+					}
 				}
 				r.done(ctx)
 			}
@@ -444,21 +462,14 @@ func (r *runner) retry(ctx context.Context, rows []int) {
 	r.log.Printf("retry %d track(s)", len(rows))
 	for _, i := range rows {
 		r.send(tui.Update{Row: i, Phase: tui.Waiting, Note: "retry queued"})
-		r.searchQ <- i
+		r.queueSearch(i)
 	}
 }
 
 // includeReview downloads the given rows (uncertain matches) from their stored
-// candidates. With all, later searches in this run download uncertain matches
-// too, as with --include-review; without it only these rows are (the selected
-// row in the TUI).
-func (r *runner) includeReview(ctx context.Context, rows []int, all bool) {
-	if all {
-		r.withReview.Store(true)
-		r.log.Printf("including uncertain matches (%d now)", len(rows))
-	} else {
-		r.log.Printf("downloading %d selected uncertain match(es)", len(rows))
-	}
+// candidates (enter in the table).
+func (r *runner) includeReview(ctx context.Context, rows []int) {
+	r.log.Printf("downloading %d uncertain match(es)", len(rows))
 	var jobs []dlJob
 	r.store.View(func(f *results.File) {
 		for _, i := range rows {
@@ -483,7 +494,7 @@ func (r *runner) includeReview(ctx context.Context, rows []int, all bool) {
 	}
 	for _, j := range jobs {
 		r.send(tui.Update{Row: j.row, Phase: tui.Found, Note: "found · " + quality(&j.cands[0])})
-		r.dlQ <- j
+		r.queueDownload(j)
 	}
 }
 
@@ -513,6 +524,142 @@ func (r *runner) done(ctx context.Context) {
 	}
 }
 
+func (r *runner) queueSearch(i int) {
+	r.mu.Lock()
+	r.live[i] = true
+	r.mu.Unlock()
+	r.searchQ <- i
+}
+
+func (r *runner) queueDownload(j dlJob) {
+	r.mu.Lock()
+	r.live[j.row] = true
+	r.mu.Unlock()
+	r.dlQ <- j
+}
+
+// begin starts the job a worker took from a queue and returns its context,
+// or parks it and returns false when its row is paused.
+func (r *runner) begin(ctx context.Context, j dlJob) (context.Context, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.paused[j.row] {
+		r.parked[j.row] = j
+		delete(r.live, j.row)
+		return nil, false
+	}
+	jctx, cancel := context.WithCancelCause(ctx)
+	r.running[j.row] = cancel
+	return jctx, true
+}
+
+// finish ends a job that begin started; j is what is left to do if it was
+// stopped. It reports whether it was: interrupted (the run stops) or paused,
+// in which case it is parked, or queued again if R came first. next keeps the
+// row live for the download that follows its search.
+func (r *runner) finish(ctx, jctx context.Context, j dlJob, next bool) bool {
+	r.mu.Lock()
+	cancel := r.running[j.row]
+	delete(r.running, j.row)
+	stopped := jctx.Err() != nil
+	u, send := tui.Update{}, stopped
+	switch {
+	case !stopped:
+		delete(r.paused, j.row) // the pause came too late: the job got done
+		if !next {
+			delete(r.live, j.row)
+		}
+	case ctx.Err() != nil:
+		u = tui.Update{Row: j.row, Phase: tui.Waiting, Note: "interrupted"}
+	case r.paused[j.row]:
+		r.parked[j.row] = j
+		delete(r.live, j.row)
+		u = tui.Update{Row: j.row, Phase: tui.Paused, Note: "paused"}
+	default:
+		u, send = r.requeueLocked(j)
+	}
+	r.mu.Unlock()
+	cancel(nil)
+	if send {
+		r.send(u)
+	}
+	return stopped
+}
+
+// requeueLocked queues a paused job again; r.mu must be held. The queues have
+// room: each row is in at most one of them.
+func (r *runner) requeueLocked(j dlJob) (tui.Update, bool) {
+	if r.closed {
+		return tui.Update{}, false
+	}
+	r.pending++
+	r.live[j.row] = true
+	if j.cands == nil {
+		r.searchQ <- j.row
+		return tui.Update{Row: j.row, Phase: tui.Waiting, Note: "resumed"}, true
+	}
+	r.dlQ <- j
+	note := "resumed"
+	if c := firstUsable(j.cands); c != nil {
+		note = "found · " + quality(c)
+	}
+	return tui.Update{Row: j.row, Phase: tui.Found, Note: note}, true
+}
+
+// pause stops the work on rows (enter on a running row in the table): queued rows are parked when
+// a worker takes them, running searches and downloads are cancelled, and so
+// is the transfer in slskd. Rows that are not queued or running are skipped.
+func (r *runner) pause(rows []int) {
+	var ups []tui.Update
+	n := 0
+	r.mu.Lock()
+	for _, i := range rows {
+		if r.paused[i] || !r.live[i] {
+			continue
+		}
+		r.paused[i] = true
+		n++
+		if cancel, ok := r.running[i]; ok {
+			cancel(pipeline.ErrPaused) // finish shows it as paused
+		} else {
+			ups = append(ups, tui.Update{Row: i, Phase: tui.Paused, Note: "paused"})
+		}
+	}
+	r.mu.Unlock()
+	r.log.Printf("pause %d track(s)", n)
+	for _, u := range ups {
+		r.send(u)
+	}
+}
+
+// resume queues paused rows again (enter on a paused row in the table).
+func (r *runner) resume(rows []int) {
+	var ups []tui.Update
+	n := 0
+	r.mu.Lock()
+	for _, i := range rows {
+		if !r.paused[i] {
+			continue
+		}
+		delete(r.paused, i)
+		n++
+		if j, ok := r.parked[i]; ok {
+			delete(r.parked, i)
+			if u, ok := r.requeueLocked(j); ok {
+				ups = append(ups, u)
+			}
+		} else if _, ok := r.running[i]; !ok {
+			// Still in its queue: it runs when a worker takes it.
+			ups = append(ups, tui.Update{Row: i, Phase: tui.Waiting, Note: "resumed"})
+		} // else it is being stopped, and finish queues it again
+	}
+	r.mu.Unlock()
+	r.log.Printf("resume %d track(s)", n)
+	for _, u := range ups {
+		r.send(u)
+	}
+}
+
 // closeQueues must be called with r.mu held.
 func (r *runner) closeQueues() {
 	if !r.closed {
@@ -527,7 +674,6 @@ func (r *runner) search(ctx context.Context, i int) (dlJob, bool) {
 	r.send(tui.Update{Row: i, Phase: tui.Searching, Note: "searching"})
 	res := r.searcher.SearchTrack(ctx, it.track)
 	if ctx.Err() != nil {
-		r.send(tui.Update{Row: i, Phase: tui.Waiting, Note: "interrupted"})
 		return dlJob{}, false // keep the previous status so the track is searched again
 	}
 	if err := r.store.Update(func(f *results.File) { applySearch(f, it.key, res) }); err != nil {
@@ -549,15 +695,16 @@ func (r *runner) search(ctx context.Context, i int) (dlJob, bool) {
 	return dlJob{}, false
 }
 
-func (r *runner) download(ctx context.Context, j dlJob) {
+// download tries the candidates of j. When ctx is cancelled it returns the
+// candidates with the failed ones marked, to continue with later.
+func (r *runner) download(ctx context.Context, j dlJob) []results.Candidate {
 	it := r.items[j.row]
 	r.send(tui.Update{Row: j.row, Phase: tui.Downloading, Note: "starting"})
 	dest, cands, err := r.dl.Download(ctx, it.track, j.cands, func(p pipeline.Progress) {
 		r.send(progressUpdate(j.row, p))
 	})
 	if ctx.Err() != nil {
-		r.send(tui.Update{Row: j.row, Phase: tui.Waiting, Note: "interrupted"})
-		return // slskd may still finish the transfer; the next run imports it
+		return cands // slskd may still finish the transfer; the next run imports it
 	}
 	if err := r.store.Update(func(f *results.File) { applyDownload(f, it.key, dest, cands, err) }); err != nil {
 		r.log.Printf("saving state: %v", err)
@@ -565,7 +712,7 @@ func (r *runner) download(ctx context.Context, j dlJob) {
 	if err != nil {
 		r.log.Printf("failed   %s: %v", it.track, err)
 		r.send(tui.Update{Row: j.row, Phase: tui.Failed, Note: err.Error()})
-		return
+		return nil
 	}
 	r.log.Printf("ok       %s -> %s", it.track, dest)
 	note := ""
@@ -573,6 +720,7 @@ func (r *runner) download(ctx context.Context, j dlJob) {
 		note = quality(b)
 	}
 	r.send(tui.Update{Row: j.row, Phase: tui.Done, Note: note})
+	return nil
 }
 
 func progressUpdate(row int, p pipeline.Progress) tui.Update {
