@@ -81,34 +81,25 @@ var (
 type Filter int
 
 const (
-	ShowAll        Filter = iota
-	ShowSearch            // search running
-	ShowInProgress        // found and waiting for a slot, or downloading
+	ShowAll    Filter = iota
+	ShowActive        // not finished yet: waiting, searching, found or downloading
 	ShowDone
-	ShowFailed
-	ShowReview // uncertain matches, downloaded with --include-review
-	ShowNotFound
+	ShowReview // needs you: failed, not found or an uncertain match (r and i keys)
 	filterCount
 )
 
-var filterNames = [filterCount]string{"all", "search", "in progress", "done", "failed", "review", "not found"}
+var filterNames = [filterCount]string{"all", "active", "done", "review"}
 
 func (f Filter) String() string { return filterNames[f] }
 
 func (f Filter) match(p Phase) bool {
 	switch f {
-	case ShowSearch:
-		return p == Searching
-	case ShowInProgress:
-		return p == Found || p == Downloading
+	case ShowActive:
+		return !p.terminal()
 	case ShowDone:
 		return p == Done
-	case ShowFailed:
-		return p == Failed
 	case ShowReview:
-		return p == Review
-	case ShowNotFound:
-		return p == NotFound
+		return p == Failed || p == NotFound || p == Review
 	}
 	return true
 }
@@ -138,6 +129,7 @@ type Model struct {
 	sel           int                        // selected row (index into rows), -1 for none
 	query         string                     // full-text filter on titles, set with /
 	editing       bool                       // typing the query: keys go to it
+	help          bool                       // the key help window is open
 }
 
 // New builds the table. cancel is called when the user asks to stop.
@@ -322,7 +314,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.editing {
 			return m.editQuery(msg)
 		}
+		if m.help {
+			switch msg.String() {
+			case "?", "esc", "q":
+				m.help = false
+			case "ctrl+c":
+				return m.quit()
+			}
+			return m, nil
+		}
 		switch msg.String() {
+		case "?":
+			m.help = true
 		case "/":
 			m.editing = true
 		case "up", "k":
@@ -337,9 +340,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.jump(false)
 		case "end", "G":
 			m.jump(true)
-		case "f":
+		case "tab":
 			m.setFilter((m.filter + 1) % filterCount)
-		case "F":
+		case "shift+tab":
 			m.setFilter((m.filter + filterCount - 1) % filterCount)
 		case "r":
 			if m.retry == nil || m.stopping {
@@ -595,7 +598,7 @@ func (m *Model) reveal(pos int) {
 	m.offset = max(min(m.offset, pos), pos-m.listHeight()+1)
 }
 
-const footerLines = 4 // separator, summary, keys, status
+const footerLines = 3 // separator, summary, status
 
 // visible returns the indices of the rows that pass the filter and contain
 // every word of the search query, in any order and case.
@@ -630,6 +633,9 @@ func (m *Model) clamp() {
 func (m Model) View() string {
 	m.clamp()
 	w := max(m.width-1, 20) // never touch the last column: avoids wrapping
+	if m.help {
+		return m.helpView(w)
+	}
 	var b strings.Builder
 	h := m.listHeight()
 	vis := m.visible()
@@ -639,7 +645,7 @@ func (m Model) View() string {
 		b.WriteByte('\n')
 	}
 	if len(vis) == 0 {
-		empty := fmt.Sprintf("no tracks: %s (f - change filter)", m.filter)
+		empty := fmt.Sprintf("no tracks: %s (tab - change filter)", m.filter)
 		if m.query != "" {
 			empty = fmt.Sprintf("no tracks match %q, filter: %s (esc - clear search)", m.query, m.filter)
 		}
@@ -657,9 +663,6 @@ func (m Model) View() string {
 	}
 	b.WriteString(runewidth.Truncate(Summary(m.phases(), elapsed), w, "…"))
 	b.WriteByte('\n')
-	b.WriteString(ansi.Truncate(m.keysLine(len(vis), h), w, "…"))
-	b.WriteByte('\n')
-	status := runewidth.Truncate(m.statusLine(), w, "…")
 	if m.editing {
 		prompt := "/" + m.query
 		if over := runewidth.StringWidth(prompt) + 1 - w/2; over > 0 {
@@ -668,48 +671,28 @@ func (m Model) View() string {
 		b.WriteString(active.Render(prompt+"█") +
 			ansi.Truncate(dim.Render(" type to search · enter - keep · esc - clear"), w-runewidth.StringWidth(prompt)-1, "…"))
 	} else if m.confirmQuit {
-		b.WriteString(yellow.Bold(true).Render(status))
+		b.WriteString(yellow.Bold(true).Render(runewidth.Truncate(m.confirmLine(), w, "…")))
 	} else {
-		b.WriteString(dim.Render(status))
+		b.WriteString(ansi.Truncate(m.statusLine(len(vis), h), w, "…"))
 	}
 	return b.String()
 }
 
-// keysLine explains scrolling and the filter; the active filter is highlighted.
-func (m Model) keysLine(n, h int) string {
-	var parts []string
-	if n > h {
-		parts = append(parts, dim.Render(fmt.Sprintf("rows %d–%d of %d", m.offset+1, m.offset+h, n)))
+func (m Model) confirmLine() string {
+	what := "stop"
+	if m.stopping {
+		what = "quit now"
 	}
-	if m.query != "" && !m.editing {
-		parts = append(parts, dim.Render("search: ")+active.Render(fmt.Sprintf("%q", m.query))+dim.Render(" (esc - clear)"))
-	} else {
-		parts = append(parts, dim.Render("/ - search"))
-	}
-	parts = append(parts, dim.Render("j/k - select"))
-	parts = append(parts, dim.Render("[ - PgUp, ] - PgDown"))
-	opts := make([]string, filterCount)
-	for f := range filterCount {
-		if f == m.filter {
-			opts[f] = active.Render(f.String())
-		} else {
-			opts[f] = dim.Render(f.String())
-		}
-	}
-	parts = append(parts, dim.Render("f/F - show [")+strings.Join(opts, dim.Render("|"))+dim.Render("] only"))
-	return strings.Join(parts, dim.Render(" · "))
+	return fmt.Sprintf("%d download(s) in progress — %s? y - yes · n/esc - no", len(m.rowsIn(Downloading)), what)
 }
 
-func (m Model) statusLine() string {
-	if m.confirmQuit {
-		n := len(m.rowsIn(Downloading))
-		what := "stop"
-		if m.stopping {
-			what = "quit now"
-		}
-		return fmt.Sprintf("%d download(s) in progress — %s? y - yes · n/esc - no", n, what)
-	}
+// statusLine tells the state of the run and what limits the table; the keys
+// are in the help window (?). n is the number of visible rows, h how many fit.
+func (m Model) statusLine(n, h int) string {
 	var parts []string
+	if m.flash != "" {
+		parts = append(parts, m.flash) // first, so it is not truncated
+	}
 	switch {
 	case !m.end.IsZero() && m.interrupted:
 		parts = append(parts, "stopped — run again to continue", "q - quit")
@@ -720,40 +703,170 @@ func (m Model) statusLine() string {
 	default:
 		parts = append(parts, "q - stop")
 	}
+	for i := range parts {
+		parts[i] = dim.Render(parts[i])
+	}
+	if m.filter != ShowAll {
+		parts = append(parts, dim.Render("filter: ")+active.Render(m.filter.String()))
+	}
+	if m.query != "" {
+		parts = append(parts, dim.Render("search: ")+active.Render(fmt.Sprintf("%q", m.query)))
+	}
 	if sel := m.selected(); sel >= 0 {
-		// The actions apply to the selected row only.
-		r := m.rows[sel]
-		if m.retry != nil && !m.stopping && (r.phase == Failed || r.phase == NotFound) {
-			parts = append(parts, "r - retry selected")
-		}
-		if m.skip != nil && !m.stopping && r.phase == Downloading && r.queued {
-			parts = append(parts, "s - skip queued peer")
-		}
-		if m.include != nil && !m.stopping && r.phase == Review {
-			parts = append(parts, "i - download selected")
-		}
-		parts = append(parts, "esc - unselect")
-	} else {
-		if m.retry != nil && !m.stopping && len(m.retryable()) > 0 {
-			parts = append(parts, "r - retry failed/not found")
-		}
-		if m.skip != nil && !m.stopping && m.queuedRows() > 0 {
-			parts = append(parts, "s - skip queued peer")
-		}
-		if m.include != nil && !m.stopping && (!m.includeOn || len(m.rowsIn(Review)) > 0) {
-			parts = append(parts, "i - download uncertain")
+		parts = append(parts, dim.Render(fmt.Sprintf("track %d selected", sel+1)))
+	}
+	if m.query != "" || m.selected() >= 0 {
+		parts = append(parts, dim.Render("esc - clear"))
+	}
+	if n > h {
+		parts = append(parts, dim.Render(fmt.Sprintf("rows %d–%d of %d", m.offset+1, m.offset+h, n)))
+	}
+	parts = append(parts, dim.Render("? - help"))
+	return strings.Join(parts, dim.Render(" · "))
+}
+
+// canRetry, canSkip and canInclude tell whether r, s and i do something now:
+// for the selected track, or for all tracks when none is selected.
+func (m Model) canRetry() bool {
+	if m.retry == nil || m.stopping {
+		return false
+	}
+	if sel := m.selected(); sel >= 0 {
+		p := m.rows[sel].phase
+		return p == Failed || p == NotFound
+	}
+	return len(m.retryable()) > 0
+}
+
+func (m Model) canSkip() bool {
+	if m.skip == nil || m.stopping || !m.end.IsZero() {
+		return false
+	}
+	if sel := m.selected(); sel >= 0 {
+		return m.rows[sel].phase == Downloading && m.rows[sel].queued
+	}
+	return m.queuedRows() > 0
+}
+
+func (m Model) canInclude() bool {
+	if m.include == nil || m.stopping {
+		return false
+	}
+	if sel := m.selected(); sel >= 0 {
+		return m.rows[sel].phase == Review
+	}
+	return !m.includeOn || len(m.rowsIn(Review)) > 0
+}
+
+type helpKey struct {
+	keys, desc string
+	on         bool // does something now; the others are dimmed
+}
+
+type helpGroup struct {
+	title string
+	keys  []helpKey
+}
+
+// helpGroups lists the keys by purpose. Keys of features that are not set up
+// (no retry callback, say) are left out.
+func (m Model) helpGroups() []helpGroup {
+	sel := m.selected() >= 0
+	filters := make([]string, filterCount)
+	for f := range filterCount {
+		filters[f] = f.String()
+		if f == m.filter {
+			filters[f] = active.Render(filters[f])
 		}
 	}
+	nav := helpGroup{"Move", []helpKey{
+		{"↑/↓ j/k", "select a track", len(m.visible()) > 0},
+		{"g/G", "first / last track", len(m.visible()) > 0},
+		{"[/]", "page up / down (also PgUp/PgDn)", true},
+		{"esc", "unselect, then clear the search", sel || m.query != ""},
+	}}
+	show := helpGroup{"Show", []helpKey{
+		{"/", "search titles (enter keeps, esc clears)", true},
+		{"tab/⇧tab", "filter: " + strings.Join(filters, " · "), true},
+	}}
+	title := "On all tracks (select one to act on it only)"
+	if sel {
+		title = fmt.Sprintf("On track %d (esc - all tracks)", m.selected()+1)
+	}
+	act := helpGroup{title: title}
+	if m.retry != nil {
+		d := "retry failed and not found tracks"
+		if sel {
+			d = "retry this track"
+		}
+		act.keys = append(act.keys, helpKey{"r", d, m.canRetry()})
+	}
+	if m.include != nil {
+		d := "download uncertain matches, now and later"
+		if sel {
+			d = "download this uncertain match"
+		}
+		act.keys = append(act.keys, helpKey{"i", d, m.canInclude()})
+	}
+	if m.skip != nil {
+		d := "stop waiting in peer queues, try other peers"
+		if sel {
+			d = "stop waiting in this peer's queue"
+		}
+		act.keys = append(act.keys, helpKey{"s", d, m.canSkip()})
+	}
+	other := helpGroup{title: "Other"}
 	if m.outputDir != "" {
-		parts = append(parts, "o - open "+m.outputDir)
+		other.keys = append(other.keys, helpKey{"o", "open " + m.outputDir, true})
 	}
 	if m.logFile != "" {
-		parts = append(parts, "l - open log "+m.logLabel)
+		other.keys = append(other.keys, helpKey{"l", "open the log " + m.logLabel, true})
 	}
-	if m.flash != "" {
-		parts = append([]string{m.flash}, parts...) // first, so it is not truncated
+	q := "stop the run (asks if downloading)"
+	switch {
+	case !m.end.IsZero():
+		q = "quit"
+	case m.stopping:
+		q = "quit now"
 	}
-	return strings.Join(parts, " · ")
+	other.keys = append(other.keys, helpKey{"q", q, true})
+	groups := []helpGroup{nav, show}
+	if len(act.keys) > 0 {
+		groups = append(groups, act)
+	}
+	return append(groups, other)
+}
+
+// helpView draws the key help as a box in the middle of the screen.
+func (m Model) helpView(w int) string {
+	groups := m.helpGroups()
+	keyW := 0
+	for _, g := range groups {
+		for _, k := range g.keys {
+			keyW = max(keyW, runewidth.StringWidth(k.keys))
+		}
+	}
+	lines := []string{active.Render("Keys")}
+	for _, g := range groups {
+		lines = append(lines, "", active.Render(g.title))
+		for _, k := range g.keys {
+			line := runewidth.FillRight(k.keys, keyW) + "  " + k.desc
+			if !k.on {
+				line = dim.Render(line)
+			}
+			lines = append(lines, line)
+		}
+	}
+	lines = append(lines, "", dim.Render("? or esc - close"))
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], w-4, "…") // room for the border and padding
+	}
+	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(strings.Join(lines, "\n"))
+	out := strings.Split(lipgloss.Place(w, m.height, lipgloss.Center, lipgloss.Center, box), "\n")
+	if len(out) > m.height {
+		out = out[:max(1, m.height)] // a small terminal shows the top
+	}
+	return strings.Join(out, "\n")
 }
 
 func (m Model) phases() []Phase {

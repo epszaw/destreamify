@@ -40,12 +40,12 @@ func TestReadCSV(t *testing.T) {
 	}
 }
 
-func TestExampleCC(t *testing.T) {
-	ts, err := ReadCSV("../../examples/cc.csv")
+func TestExampleSample(t *testing.T) {
+	ts, err := ReadCSV("../../examples/sample.csv")
 	if err != nil || len(ts) != 8 {
 		t.Fatalf("got %d tracks, %v", len(ts), err)
 	}
-	if ts[2].Artist != "Nine Inch Nails" || ts[2].Album != "The Slip" || ts[2].Playlist != "cc" {
+	if ts[2].Artist != "Nine Inch Nails" || ts[2].Album != "The Slip" || ts[2].Playlist != "sample" {
 		t.Errorf("unexpected %+v", ts[2])
 	}
 }

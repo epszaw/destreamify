@@ -25,12 +25,12 @@ cp .env.example .env    # Soulseek login and slskd API key
 docker compose up -d    # starts slskd on http://localhost:5030
 
 ./destreamify check                              # slskd up and logged in?
-./destreamify --csv examples/cc.csv              # search + download into ./downloads
+./destreamify --csv examples/sample.csv          # search + download into ./downloads
 ./destreamify --spotify ~/Downloads/my_spotify_data
 ./destreamify status                             # coverage per playlist
 ```
 
-[`examples/cc.csv`](examples/cc.csv) lists Creative Commons tracks to try it on.
+[`examples/sample.csv`](examples/sample.csv) lists Creative Commons tracks to try it on.
 
 **CSV:** needs a header with `artist` and `title`. `album`, `duration` and `playlist` columns are optional. Format details and a prompt for making the list with an AI assistant: [docs/csv.md](docs/csv.md).
 
@@ -50,11 +50,17 @@ Progress is a live table:
 
 ──────────────────────────────────────────────────────────────────────────
 Total: 3/8, Downloaded: 1, Failed: 1, Review: 1, Not found: 0, Time elapsed: 02:42
-/ - search · j/k - select · [ - PgUp, ] - PgDown · f/F - show [all|search|in progress|done|failed|review|not found] only
-q - stop · s - skip queued peer · r - retry failed/not found · i - download uncertain · o - open ./downloads · l - open log ~/.config/destreamify/logs.txt
+q - stop · ? - help
 ```
 
-`✓` downloaded, `✗` failed, `?` not found or uncertain, `•` found and waiting for a slot, `·` not started. The keys are listed in the footer. `/` searches titles as you type: `enter` keeps the result, `esc` clears it. `↑`/`↓` or `j`/`k` select a row (`g`/`G` jump to the top/bottom); `r`, `i` and `s` then act on that track only, and `esc` unselects. Runs are resumable: the next run skips what is already downloaded.
+`✓` downloaded, `✗` failed, `?` not found or uncertain, `•` found and waiting for a slot, `·` not started. `?` lists the keys. The main ones:
+
+- `/` searches titles as you type: `enter` keeps the result, `esc` clears it.
+- `tab`/`shift+tab` switch the filter: `all`, `active` (not finished yet), `done`, `review` (failed, not found or uncertain).
+- `↑`/`↓` or `j`/`k` select a row (`g`/`G` jump to the top/bottom); `esc` unselects.
+- `r` retries failed and not found tracks, `i` downloads uncertain matches, `s` stops waiting in a peer's queue. With a row selected they act on that track only.
+
+Runs are resumable: the next run skips what is already downloaded.
 
 All flags (output folder, formats, quality, timeouts, `--force`, `--include-review`…): `./destreamify --help`.
 

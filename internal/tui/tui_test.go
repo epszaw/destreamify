@@ -16,7 +16,7 @@ import (
 func TestView(t *testing.T) {
 	titles := []string{"Amenra - A Solitary Reign", "Heaven In Her Arms - 月虹と深潭", "Sunn O))) - Big Church [megszentségteleníthetetlenségeskedéseitekért]", "Swans - The Seer", "Earth - Old Black"}
 	var m tea.Model = New(titles, nil).WithLogFile("logs.txt", "logs.txt")
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 70, Height: 7})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 70, Height: 6})
 	for _, u := range []Update{
 		{Row: 0, Phase: Done, Note: "flac"},
 		{Row: 1, Phase: Downloading, Bar: true, Done: 12 << 20, Size: 40 << 20},
@@ -29,7 +29,7 @@ func TestView(t *testing.T) {
 	view := m.View()
 	t.Log("\n" + view)
 	lines := strings.Split(view, "\n")
-	if len(lines) != 7 { // 3 visible rows + 4 footer lines
+	if len(lines) != 6 { // 3 visible rows + 3 footer lines
 		t.Fatalf("got %d lines", len(lines))
 	}
 	for _, l := range lines {
@@ -62,7 +62,7 @@ func TestView(t *testing.T) {
 		t.Errorf("bars differ:\n%s\n%s", v[0], v[2])
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}}) // page down, clamped
-	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "3.") || !strings.Contains(v, "rows 3–5 of 5 · / - search · j/k - select · [ - PgUp, ] - PgDown") {
+	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "3.") || !strings.Contains(v, "q - stop · rows 3–5 of 5 · ? - help") {
 		t.Errorf("scroll wrong:\n%s", v)
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}}) // page up
@@ -92,6 +92,21 @@ func TestReport(t *testing.T) {
 	}
 }
 
+// hint returns how the help window lists key k: "" when it is not listed,
+// else its description, with "off: " in front when it does nothing now.
+func hint(m tea.Model, k string) string {
+	for _, g := range m.(Model).helpGroups() {
+		for _, h := range g.keys {
+			if h.keys == k && !h.on {
+				return "off: " + h.desc
+			} else if h.keys == k {
+				return h.desc
+			}
+		}
+	}
+	return ""
+}
+
 func key(r rune) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
 
 func TestFilter(t *testing.T) {
@@ -103,28 +118,44 @@ func TestFilter(t *testing.T) {
 	} {
 		m, _ = m.Update(u)
 	}
-	want := map[string]string{"search": "B - Two", "in progress": "C - Three", "done": "A - One", "failed": "D - Four", "review": "F - Six", "not found": "E - Five"}
-	for _, name := range []string{"search", "in progress", "done", "failed", "review", "not found"} {
-		m, _ = m.Update(key('f'))
+	want := map[string][]string{
+		"active": {"B - Two", "C - Three"},
+		"done":   {"A - One"},
+		"review": {"D - Four", "E - Five", "F - Six"},
+	}
+	for _, name := range []string{"active", "done", "review"} {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		if f := m.(Model).filter.String(); f != name {
+			t.Fatalf("tab: got %s, want %s", f, name)
+		}
 		v := ansi.Strip(m.View())
 		rows := strings.Split(v, "\n")
-		if !strings.Contains(rows[0], want[name]) || strings.Contains(rows[1], " - ") && !strings.HasPrefix(rows[1], "─") {
-			t.Errorf("filter %s:\n%s", name, v)
+		for i, title := range want[name] {
+			if !strings.Contains(rows[i], title) {
+				t.Errorf("filter %s, row %d: want %s\n%s", name, i, title, v)
+			}
 		}
-		if !strings.Contains(v, "f/F - show [all|search|in progress|done|failed|review|not found] only") {
-			t.Errorf("keys line missing:\n%s", v)
+		if next := rows[len(want[name])]; strings.Contains(next, " - ") && !strings.HasPrefix(next, "─") {
+			t.Errorf("filter %s shows extra rows:\n%s", name, v)
+		}
+		if !strings.Contains(rows[len(rows)-1], "filter: "+name) {
+			t.Errorf("status line misses the filter:\n%s", v)
 		}
 	}
-	m, _ = m.Update(key('f')) // back to all
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // back to all
 	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "1.") || !strings.Contains(v, "5. ?") {
 		t.Errorf("all:\n%s", v)
 	}
-	// F goes backwards: all → not found → review
-	for _, name := range []string{"not found", "review"} {
-		m, _ = m.Update(key('F'))
+	// shift+tab goes backwards: all → review → done
+	for _, name := range []string{"review", "done"} {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
 		if f := m.(Model).filter.String(); f != name {
-			t.Errorf("F: got %s, want %s", f, name)
+			t.Errorf("shift+tab: got %s, want %s", f, name)
 		}
+	}
+	// Tracks not started yet count as active.
+	if !ShowActive.match(Waiting) || ShowActive.match(Review) {
+		t.Error("active must hold unfinished tracks only")
 	}
 }
 
@@ -140,8 +171,11 @@ func TestRetry(t *testing.T) {
 		m, _ = m.Update(u)
 	}
 	m, _ = m.Update(Finished{})
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit · r - retry failed/not found") {
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit · ? - help") {
 		t.Errorf("status line:\n%s", v)
+	}
+	if h := hint(m, "r"); h != "retry failed and not found tracks" {
+		t.Errorf("r hint: %q", h)
 	}
 	m, cmd := m.Update(key('r'))
 	if cmd == nil {
@@ -156,8 +190,8 @@ func TestRetry(t *testing.T) {
 		t.Errorf("rows not queued / still finished: %+v", mm.rows)
 	}
 	v := ansi.Strip(m.View())
-	if !strings.Contains(v, "q - stop") || strings.Contains(v, "r - retry") {
-		t.Errorf("status line after retry:\n%s", v)
+	if !strings.Contains(v, "q - stop") || !strings.HasPrefix(hint(m, "r"), "off: ") {
+		t.Errorf("status line after retry:\n%s\nr: %q", v, hint(m, "r"))
 	}
 	if _, cmd := m.Update(key('r')); cmd != nil {
 		t.Error("nothing left to retry: r should do nothing")
@@ -191,8 +225,8 @@ func TestOpen(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "downloads")
 	var m tea.Model = New([]string{"A - One"}, nil).WithOutputDir(out).WithLogFile("/x/logs.txt", "~/logs.txt")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 300, Height: 10})
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "q - stop · o - open "+out+" · l - open log ~/logs.txt") {
-		t.Errorf("status line:\n%s", v)
+	if h, l := hint(m, "o"), hint(m, "l"); h != "open "+out || l != "open the log ~/logs.txt" {
+		t.Errorf("hints: o %q, l %q", h, l)
 	}
 	for _, k := range []rune{'o', 'l'} {
 		_, cmd := m.Update(key(k))
@@ -220,10 +254,10 @@ func TestFooterAtBottom(t *testing.T) {
 	if len(lines) != 12 {
 		t.Fatalf("got %d lines, want 12:\n%s", len(lines), strings.Join(lines, "\n"))
 	}
-	if !strings.HasPrefix(lines[1], "2.") || lines[2] != "" || lines[7] != "" || !strings.HasPrefix(lines[8], "─") {
+	if !strings.HasPrefix(lines[1], "2.") || lines[2] != "" || lines[8] != "" || !strings.HasPrefix(lines[9], "─") {
 		t.Errorf("footer not pinned:\n%s", strings.Join(lines, "\n"))
 	}
-	m, _ = m.Update(key('f')) // empty filter: one "no tracks" line
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // empty filter: one "no tracks" line
 	if lines := strings.Split(m.View(), "\n"); len(lines) != 12 {
 		t.Errorf("empty filter: got %d lines", len(lines))
 	}
@@ -240,8 +274,8 @@ func TestIncludeReview(t *testing.T) {
 		m, _ = m.Update(u)
 	}
 	m, _ = m.Update(Finished{})
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit · i - download uncertain") {
-		t.Errorf("status line:\n%s", v)
+	if h := hint(m, "i"); h != "download uncertain matches, now and later" {
+		t.Errorf("i hint: %q", h)
 	}
 	m, cmd := m.Update(key('i'))
 	if cmd == nil {
@@ -256,7 +290,7 @@ func TestIncludeReview(t *testing.T) {
 		t.Errorf("after i: %+v", mm)
 	}
 	v := ansi.Strip(m.View())
-	if !strings.Contains(v, "uncertain matches are downloaded now") || strings.Contains(v, "i - download") {
+	if !strings.Contains(v, "uncertain matches are downloaded now") || !strings.HasPrefix(hint(m, "i"), "off: ") {
 		t.Errorf("status line after i:\n%s", v)
 	}
 	if _, cmd := m.Update(key('i')); cmd != nil {
@@ -269,8 +303,8 @@ func TestIncludeReview(t *testing.T) {
 
 	// --include-review: no hint
 	var on tea.Model = New([]string{"A - One"}, nil).WithIncludeReview(true, func([]int, bool) {})
-	if v := ansi.Strip(on.View()); strings.Contains(v, "i - download") {
-		t.Errorf("hint with --include-review:\n%s", v)
+	if h := hint(on, "i"); !strings.HasPrefix(h, "off: ") {
+		t.Errorf("hint with --include-review: %q", h)
 	}
 }
 
@@ -287,7 +321,7 @@ func TestConfirmQuit(t *testing.T) {
 	if v := ansi.Strip(m.View()); !strings.Contains(v, "1 download(s) in progress — stop? y - yes · n/esc - no") {
 		t.Errorf("no prompt:\n%s", v)
 	}
-	m, _ = m.Update(key('f')) // other keys are ignored while asking
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab}) // other keys are ignored while asking
 	if m.(Model).filter != ShowAll {
 		t.Error("f should be ignored during the prompt")
 	}
@@ -333,12 +367,12 @@ func TestSkip(t *testing.T) {
 	var m tea.Model = New([]string{"A - One", "B - Two"}, nil).WithSkip(func([]int) int { calls++; return 1 })
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
 	m, _ = m.Update(Update{Row: 1, Phase: Downloading, Note: "requesting from x"})
-	if v := ansi.Strip(m.View()); strings.Contains(v, "s - skip") {
-		t.Errorf("hint without queued rows:\n%s", v)
+	if h := hint(m, "s"); !strings.HasPrefix(h, "off: ") {
+		t.Errorf("hint without queued rows: %q", h)
 	}
 	m, _ = m.Update(Update{Row: 0, Phase: Downloading, Queued: true, Note: "queued at peer (1/3) · next peer in 9:59"})
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "q - stop · s - skip queued peer") {
-		t.Errorf("no hint:\n%s", v)
+	if h := hint(m, "s"); h != "stop waiting in peer queues, try other peers" {
+		t.Errorf("s hint: %q", h)
 	}
 	_, cmd := m.Update(key('s'))
 	if cmd == nil {
@@ -386,7 +420,7 @@ func TestSearch(t *testing.T) {
 	if !strings.HasPrefix(v, "1. ") {
 		t.Errorf("rows keep their numbers:\n%s", v)
 	}
-	// Keys go to the query while typing: q does not quit, f does not filter.
+	// Keys go to the query while typing: q does not quit.
 	m, cmd := m.Update(key('q'))
 	if cmd != nil || m.(Model).query != "monkey KEVINq" || m.(Model).filter != ShowAll {
 		t.Errorf("q while typing: query %q", m.(Model).query)
@@ -405,18 +439,18 @@ func TestSearch(t *testing.T) {
 	if mm := m.(Model); mm.editing || mm.query != "monkey" {
 		t.Errorf("enter: editing %v, query %q", mm.editing, mm.query)
 	}
-	if v := ansi.Strip(m.View()); !strings.Contains(v, `search: "monkey" (esc - clear)`) || !strings.Contains(v, "q - stop") {
+	if v := ansi.Strip(m.View()); !strings.Contains(v, `q - stop · search: "monkey" · esc - clear`) {
 		t.Errorf("kept filter:\n%s", v)
 	}
 	// The search combines with the status filter.
-	for range ShowFailed {
-		m, _ = m.Update(key('f'))
+	for range ShowReview {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	}
 	if got := shown(); len(got) != 1 || got[0] != 3 {
-		t.Errorf("monkey + failed: visible %v", got)
+		t.Errorf("monkey + review: visible %v", got)
 	}
-	m, _ = m.Update(key('f'))
-	if v := ansi.Strip(m.View()); !strings.Contains(v, `no tracks match "monkey", filter: review (esc - clear search)`) {
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, `no tracks match "monkey", filter: done (esc - clear search)`) {
 		t.Errorf("empty result:\n%s", v)
 	}
 
@@ -425,8 +459,8 @@ func TestSearch(t *testing.T) {
 	if cmd != nil || m.(Model).query != "" || m.(Model).stopping {
 		t.Errorf("esc should clear the search, not stop")
 	}
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "/ - search") {
-		t.Errorf("search hint:\n%s", v)
+	if v := ansi.Strip(m.View()); strings.Contains(v, "search:") || !strings.Contains(v, "filter: done") {
+		t.Errorf("search still shown:\n%s", v)
 	}
 
 	// esc while typing drops the query.
@@ -455,7 +489,7 @@ func TestSelect(t *testing.T) {
 			included <- rows
 		}).
 		WithSkip(func(rows []int) int { skipped <- rows; return len(rows) })
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 7}) // 3 rows on screen
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 6}) // 3 rows on screen
 	for _, u := range []Update{
 		{Row: 0, Phase: Failed}, {Row: 1, Phase: Done}, {Row: 2, Phase: Review},
 		{Row: 3, Phase: Downloading, Queued: true}, {Row: 4, Phase: Failed}, {Row: 5, Phase: NotFound},
@@ -474,8 +508,12 @@ func TestSelect(t *testing.T) {
 		t.Fatalf("j: sel %d", sel())
 	}
 	v := strings.Split(ansi.Strip(m.View()), "\n")
-	if !strings.Contains(v[len(v)-1], "r - retry selected") || !strings.Contains(v[len(v)-1], "esc - unselect") {
+	if !strings.Contains(v[len(v)-1], "track 1 selected · esc - clear") {
 		t.Errorf("status line for a failed row:\n%s", v[len(v)-1])
+	}
+	if r, s, i := hint(m, "r"), hint(m, "s"), hint(m, "i"); r != "retry this track" ||
+		!strings.HasPrefix(s, "off: ") || !strings.HasPrefix(i, "off: ") {
+		t.Errorf("hints for a failed row: r %q, s %q, i %q", r, s, i)
 	}
 	// r retries only the selected row.
 	m, cmd := m.Update(key('r'))
@@ -571,15 +609,70 @@ func TestSelect(t *testing.T) {
 
 	// A selected row that leaves the status filter is unselected.
 	m, _ = m.Update(Update{Row: 0, Phase: Failed})
-	m, _ = m.Update(key('F'))
-	m, _ = m.Update(key('F'))
-	m, _ = m.Update(key('F')) // failed
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab}) // review
 	m, _ = m.Update(key('j'))
 	if sel() != 0 {
-		t.Fatalf("select in failed: %d", sel())
+		t.Fatalf("select in review: %d", sel())
 	}
 	m, _ = m.Update(Update{Row: 0, Phase: Searching})
 	if sel() != -1 {
 		t.Errorf("row left the filter, still selected: %d", sel())
+	}
+}
+
+func TestHelp(t *testing.T) {
+	var m tea.Model = New([]string{"A - One", "B - Two"}, nil).
+		WithRetry(func([]int) {}).WithLogFile("/x/logs.txt", "~/logs.txt")
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	m, _ = m.Update(Update{Row: 1, Phase: Failed})
+	if v := ansi.Strip(m.View()); !strings.HasSuffix(v, "q - stop · ? - help") {
+		t.Errorf("footer:\n%s", v)
+	}
+	m, _ = m.Update(key('?'))
+	v := ansi.Strip(m.View())
+	t.Log("\n" + v)
+	lines := strings.Split(v, "\n")
+	if len(lines) != 30 {
+		t.Errorf("got %d lines, want the screen height", len(lines))
+	}
+	for _, l := range lines {
+		if w := runewidth.StringWidth(l); w > 59 {
+			t.Errorf("line too wide (%d): %q", w, l)
+		}
+	}
+	for _, want := range []string{"Keys", "j/k", "select a track", "tab/⇧tab", "r", "retry failed and not found tracks", "open the log ~/logs.txt", "? or esc - close"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("help misses %q", want)
+		}
+	}
+	if strings.Contains(v, "uncertain") || strings.Contains(v, "peer") {
+		t.Error("help lists keys of features that are not set up")
+	}
+	// Keys do nothing while the help is open, except closing it.
+	m, cmd := m.Update(key('r'))
+	if cmd != nil || m.(Model).rows[1].phase != Failed {
+		t.Error("r acted behind the help window")
+	}
+	m, cmd = m.Update(key('q'))
+	if cmd != nil || m.(Model).help || m.(Model).stopping {
+		t.Error("q should close the help, not stop")
+	}
+	m, _ = m.Update(key('?'))
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.(Model).help {
+		t.Error("esc should close the help")
+	}
+	// A small terminal shows the top of the box.
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 40, Height: 8})
+	m, _ = m.Update(key('?'))
+	if lines := strings.Split(ansi.Strip(m.View()), "\n"); len(lines) != 8 || !strings.Contains(lines[1], "Keys") {
+		t.Errorf("small help:\n%s", strings.Join(lines, "\n"))
+	}
+	// While typing a search, ? is part of the query.
+	m, _ = m.Update(key('?'))
+	m, _ = m.Update(key('/'))
+	m, _ = m.Update(key('?'))
+	if mm := m.(Model); mm.help || mm.query != "?" {
+		t.Errorf("? while typing: help %v, query %q", mm.help, mm.query)
 	}
 }

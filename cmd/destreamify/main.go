@@ -75,7 +75,7 @@ with liked songs, Playlist*.json with your playlists, or the unpacked export fol
 searches every track on Soulseek through slskd and downloads it into --output as soon as
 it is found. Progress is shown as a live table; details go to the log file. Runs are
 resumable: tracks already downloaded are skipped.`,
-		Example: `  destreamify --csv examples/cc.csv
+		Example: `  destreamify --csv examples/sample.csv
   destreamify --csv a.csv,b.csv --format mp3,flac
   destreamify --spotify ~/Downloads/my_spotify_data
   destreamify --spotify YourLibrary.json,Playlist1.json`,

@@ -38,7 +38,7 @@ Nine Inch Nails,Discipline,The Slip,4:19,CC Rock,CC BY-NC-SA 3.0
 Jonathan Coulton,Code Monkey,Thing a Week Three,,CC Rock,CC BY-NC 3.0
 ```
 
-[`examples/cc.csv`](../examples/cc.csv) is a longer list of Creative Commons tracks.
+[`examples/sample.csv`](../examples/sample.csv) is a longer list of Creative Commons tracks.
 
 ## Prompt for AI assistants
 

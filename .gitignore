@@ -9,3 +9,6 @@ logs.txt
 *.lock
 /downloads/
 .DS_Store
+examples/
+!examples/sample.csv
+!examples/sample.spotify.json
