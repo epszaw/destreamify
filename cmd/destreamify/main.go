@@ -18,6 +18,9 @@ import (
 	"destreamify/internal/slskd"
 )
 
+// version is set at build time: -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
 type globalFlags struct {
 	slskdURL   string
 	apiKey     string
@@ -76,6 +79,7 @@ resumable: tracks already downloaded are skipped.`,
   destreamify --csv a.csv,b.csv --format mp3,flac
   destreamify --spotify ~/Downloads/my_spotify_data
   destreamify --spotify YourLibrary.json,Playlist1.json`,
+		Version:      version,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {

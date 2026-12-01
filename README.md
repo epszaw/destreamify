@@ -11,6 +11,12 @@ The input is a CSV with playlists (for example, an Exportify export) or the acco
 >
 > The program is provided "as is", without warranty of any kind.
 
+## Install
+
+Prebuilt binaries for Linux, macOS and Windows (amd64 and arm64) are attached to every [release](../../releases), together with `docker-compose.yml`, `.env.example` and `SHA256SUMS`. Unpack the archive and run `./destreamify --version`. Or build from source, as below.
+
+Releases are made by the manual `release` workflow (Actions → release → Run workflow) with a semver version such as `1.2.3` or `1.2.3-rc.1`. It runs the tests, builds the binaries, creates the tag `v<version>` and the release. Versions with a pre-release part are marked as pre-releases.
+
 ## Quick start
 
 ```sh
