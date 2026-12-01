@@ -2,6 +2,8 @@ package tui
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 
 func TestView(t *testing.T) {
 	titles := []string{"Amenra - A Solitary Reign", "Heaven In Her Arms - 月虹と深潭", "Sunn O))) - Big Church [megszentségteleníthetetlenségeskedéseitekért]", "Swans - The Seer", "Earth - Old Black"}
-	var m tea.Model = New(titles, nil, "log: logs.txt")
+	var m tea.Model = New(titles, nil).WithLogFile("logs.txt", "logs.txt")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 70, Height: 7})
 	for _, u := range []Update{
 		{Row: 0, Phase: Done, Note: "flac"},
@@ -47,7 +49,7 @@ func TestView(t *testing.T) {
 	if a, b, c := col(plain[0], "flac"), col(plain[1], "█"), col(plain[2], "all candidates"); a != b || b != c {
 		t.Errorf("right column misaligned: %d %d %d", a, b, c)
 	}
-	if !strings.Contains(view, "Total: 2/5, Downloaded: 1, Failed: 1, Not found: 0") {
+	if !strings.Contains(view, "Total: 2/5, Downloaded: 1, Failed: 1, Review: 0, Not found: 0") {
 		t.Errorf("footer wrong:\n%s", view)
 	}
 	// Bars of different sizes end at the same column.
@@ -70,14 +72,18 @@ func TestView(t *testing.T) {
 }
 
 func TestReport(t *testing.T) {
-	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three"}, nil, "")
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four"}, nil)
 	m, _ = m.Update(Update{Row: 0, Phase: Done})
 	m, _ = m.Update(Update{Row: 1, Phase: Failed, Note: "all candidates failed"})
 	m, _ = m.Update(Update{Row: 2, Phase: NotFound, Note: "not found"})
+	m, _ = m.Update(Update{Row: 3, Phase: Review, Note: "uncertain match 0.70 (--include-review)"})
 	m, _ = m.Update(Finished{})
 	var b strings.Builder
 	m.(Model).Report(&b)
-	want := "Failed:\n  2. B - Two  (all candidates failed)\nNot found:\n  3. C - Three  (not found)\nTotal: 3/3, Downloaded: 1, Failed: 1, Not found: 1"
+	want := "Failed:\n  2. B - Two  (all candidates failed)\n" +
+		"Review (download with --include-review):\n  4. D - Four  (uncertain match 0.70 (--include-review))\n" +
+		"Not found:\n  3. C - Three  (not found)\n" +
+		"Total: 4/4, Downloaded: 1, Failed: 1, Review: 1, Not found: 1"
 	if !strings.HasPrefix(b.String(), want) {
 		t.Errorf("got:\n%s", b.String())
 	}
@@ -86,23 +92,23 @@ func TestReport(t *testing.T) {
 func key(r rune) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
 
 func TestFilter(t *testing.T) {
-	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four", "E - Five"}, nil, "")
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four", "E - Five", "F - Six"}, nil)
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 20})
 	for _, u := range []Update{
 		{Row: 0, Phase: Done}, {Row: 1, Phase: Searching}, {Row: 2, Phase: Downloading},
-		{Row: 3, Phase: Failed}, {Row: 4, Phase: NotFound},
+		{Row: 3, Phase: Failed}, {Row: 4, Phase: NotFound}, {Row: 5, Phase: Review},
 	} {
 		m, _ = m.Update(u)
 	}
-	want := map[string]string{"search": "B - Two", "in progress": "C - Three", "done": "A - One", "failed": "D - Four", "not found": "E - Five"}
-	for _, name := range []string{"search", "in progress", "done", "failed", "not found"} {
+	want := map[string]string{"search": "B - Two", "in progress": "C - Three", "done": "A - One", "failed": "D - Four", "review": "F - Six", "not found": "E - Five"}
+	for _, name := range []string{"search", "in progress", "done", "failed", "review", "not found"} {
 		m, _ = m.Update(key('f'))
 		v := ansi.Strip(m.View())
 		rows := strings.Split(v, "\n")
 		if !strings.Contains(rows[0], want[name]) || strings.Contains(rows[1], " - ") && !strings.HasPrefix(rows[1], "─") {
 			t.Errorf("filter %s:\n%s", name, v)
 		}
-		if !strings.Contains(v, "f - show [all|search|in progress|done|failed|not found] only") {
+		if !strings.Contains(v, "f/F - show [all|search|in progress|done|failed|review|not found] only") {
 			t.Errorf("keys line missing:\n%s", v)
 		}
 	}
@@ -110,46 +116,237 @@ func TestFilter(t *testing.T) {
 	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "1.") || !strings.Contains(v, "5. ?") {
 		t.Errorf("all:\n%s", v)
 	}
+	// F goes backwards: all → not found → review
+	for _, name := range []string{"not found", "review"} {
+		m, _ = m.Update(key('F'))
+		if f := m.(Model).filter.String(); f != name {
+			t.Errorf("F: got %s, want %s", f, name)
+		}
+	}
+}
+
+func TestRetry(t *testing.T) {
+	got := make(chan []int, 1)
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four"}, nil).
+		WithRetry(func(rows []int) { got <- rows })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
+	for _, u := range []Update{
+		{Row: 0, Phase: Done}, {Row: 1, Phase: Failed, Note: "all candidates failed"},
+		{Row: 2, Phase: NotFound, Note: "not found"}, {Row: 3, Phase: Review},
+	} {
+		m, _ = m.Update(u)
+	}
+	m, _ = m.Update(Finished{})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit · r - retry failed/not found") {
+		t.Errorf("status line:\n%s", v)
+	}
+	m, cmd := m.Update(key('r'))
+	if cmd == nil {
+		t.Fatal("r should return a command")
+	}
+	cmd()
+	if rows := <-got; len(rows) != 2 || rows[0] != 1 || rows[1] != 2 {
+		t.Errorf("retried rows %v", rows)
+	}
+	mm := m.(Model)
+	if mm.rows[1].phase != Waiting || mm.rows[2].note != "retry queued" || !mm.end.IsZero() {
+		t.Errorf("rows not queued / still finished: %+v", mm.rows)
+	}
+	v := ansi.Strip(m.View())
+	if !strings.Contains(v, "q - stop") || strings.Contains(v, "r - retry") {
+		t.Errorf("status line after retry:\n%s", v)
+	}
+	if _, cmd := m.Update(key('r')); cmd != nil {
+		t.Error("nothing left to retry: r should do nothing")
+	}
 }
 
 func TestStaysOpenAfterFinish(t *testing.T) {
-	var m tea.Model = New([]string{"A - One"}, nil, "")
+	var m tea.Model = New([]string{"A - One"}, nil)
 	m, _ = m.Update(Update{Row: 0, Phase: Done})
 	m, cmd := m.Update(Finished{})
 	if cmd != nil {
 		t.Fatal("TUI should stay open after finishing")
 	}
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q quit") {
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit") {
 		t.Errorf("status:\n%s", v)
 	}
 	if _, cmd = m.Update(key('q')); cmd == nil {
 		t.Error("q should quit after finishing")
 	}
 	// After the user pressed q to stop, Finished closes the TUI.
-	var s tea.Model = New([]string{"A - One"}, nil, "")
+	var s tea.Model = New([]string{"A - One"}, nil)
 	s, _ = s.Update(key('q'))
 	if _, cmd = s.Update(Finished{}); cmd == nil {
 		t.Error("should quit when the user stopped the run")
 	}
 }
 
-func TestOpenOutputDir(t *testing.T) {
-	var opened string
-	openDir = func(dir string) error { opened = dir; return nil }
-	var m tea.Model = New([]string{"A - One"}, nil, "log: logs.txt").WithOutputDir("./downloads")
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "q stop · o - open ./downloads · log: logs.txt") {
+func TestOpen(t *testing.T) {
+	var opened []string
+	openPath = func(p string) error { opened = append(opened, p); return nil }
+	out := filepath.Join(t.TempDir(), "downloads")
+	var m tea.Model = New([]string{"A - One"}, nil).WithOutputDir(out).WithLogFile("/x/logs.txt", "~/logs.txt")
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 300, Height: 10})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "q - stop · o - open "+out+" · l - open log ~/logs.txt") {
 		t.Errorf("status line:\n%s", v)
 	}
-	_, cmd := m.Update(key('o'))
-	if cmd == nil {
-		t.Fatal("o should return a command")
+	for _, k := range []rune{'o', 'l'} {
+		_, cmd := m.Update(key(k))
+		if cmd == nil {
+			t.Fatalf("%c should return a command", k)
+		}
+		m, _ = m.Update(cmd())
 	}
-	m, _ = m.Update(cmd())
-	if opened != "./downloads" {
+	if len(opened) != 2 || opened[0] != out || opened[1] != "/x/logs.txt" {
 		t.Errorf("opened %q", opened)
 	}
-	m, _ = m.Update(openedMsg{err: errors.New("no file manager")})
-	if v := ansi.Strip(m.View()); !strings.Contains(v, "cannot open ./downloads: no file manager") {
+	if _, err := os.Stat(out); err != nil {
+		t.Errorf("output dir not created: %v", err)
+	}
+	m, _ = m.Update(openedMsg{path: "/x/logs.txt", err: errors.New("no app")})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "cannot open /x/logs.txt: no app") {
 		t.Errorf("error not shown:\n%s", v)
+	}
+}
+
+func TestFooterAtBottom(t *testing.T) {
+	var m tea.Model = New([]string{"A - One", "B - Two"}, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 12})
+	lines := strings.Split(ansi.Strip(m.View()), "\n")
+	if len(lines) != 12 {
+		t.Fatalf("got %d lines, want 12:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	if !strings.HasPrefix(lines[1], "2.") || lines[2] != "" || lines[7] != "" || !strings.HasPrefix(lines[8], "─") {
+		t.Errorf("footer not pinned:\n%s", strings.Join(lines, "\n"))
+	}
+	m, _ = m.Update(key('f')) // empty filter: one "no tracks" line
+	if lines := strings.Split(m.View(), "\n"); len(lines) != 12 {
+		t.Errorf("empty filter: got %d lines", len(lines))
+	}
+}
+
+func TestIncludeReview(t *testing.T) {
+	got := make(chan []int, 1)
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three"}, nil).
+		WithIncludeReview(false, func(rows []int) { got <- rows })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
+	for _, u := range []Update{
+		{Row: 0, Phase: Done}, {Row: 1, Phase: Review, Note: "uncertain match 0.70 (--include-review)"}, {Row: 2, Phase: NotFound},
+	} {
+		m, _ = m.Update(u)
+	}
+	m, _ = m.Update(Finished{})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "finished · q - quit · i - download uncertain") {
+		t.Errorf("status line:\n%s", v)
+	}
+	m, cmd := m.Update(key('i'))
+	if cmd == nil {
+		t.Fatal("i should return a command")
+	}
+	cmd().(tea.BatchMsg)[0]() // the include call; [1] is the flash timer
+	if rows := <-got; len(rows) != 1 || rows[0] != 1 {
+		t.Errorf("included rows %v", rows)
+	}
+	mm := m.(Model)
+	if mm.rows[1].phase != Waiting || mm.rows[1].note != "download queued" || !mm.end.IsZero() || !mm.includeOn {
+		t.Errorf("after i: %+v", mm)
+	}
+	v := ansi.Strip(m.View())
+	if !strings.Contains(v, "uncertain matches are downloaded now") || strings.Contains(v, "i - download") {
+		t.Errorf("status line after i:\n%s", v)
+	}
+	if _, cmd := m.Update(key('i')); cmd != nil {
+		t.Error("already on and nothing to include: i should do nothing")
+	}
+	m, _ = m.Update(flashExpired{mm.flashID})
+	if v := ansi.Strip(m.View()); strings.Contains(v, "downloaded now") {
+		t.Errorf("flash not cleared:\n%s", v)
+	}
+
+	// --include-review: no hint
+	var on tea.Model = New([]string{"A - One"}, nil).WithIncludeReview(true, func([]int) {})
+	if v := ansi.Strip(on.View()); strings.Contains(v, "i - download") {
+		t.Errorf("hint with --include-review:\n%s", v)
+	}
+}
+
+func TestConfirmQuit(t *testing.T) {
+	cancelled := 0
+	var m tea.Model = New([]string{"A - One", "B - Two"}, func() { cancelled++ })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 10})
+	m, _ = m.Update(Update{Row: 0, Phase: Downloading, Bar: true, Done: 1, Size: 10})
+
+	m, cmd := m.Update(key('q'))
+	if cmd != nil || cancelled != 0 {
+		t.Fatal("q while downloading should ask first")
+	}
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "1 download(s) in progress — stop? y - yes · n/esc - no") {
+		t.Errorf("no prompt:\n%s", v)
+	}
+	m, _ = m.Update(key('f')) // other keys are ignored while asking
+	if m.(Model).filter != ShowAll {
+		t.Error("f should be ignored during the prompt")
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if v := ansi.Strip(m.View()); strings.Contains(v, "in progress —") || cancelled != 0 {
+		t.Errorf("esc should cancel the prompt:\n%s", v)
+	}
+	m, _ = m.Update(key('q'))
+	m, _ = m.Update(key('n'))
+	if m.(Model).stopping || cancelled != 0 {
+		t.Error("n should cancel")
+	}
+	m, _ = m.Update(key('q'))
+	m, _ = m.Update(key('y'))
+	if !m.(Model).stopping || cancelled != 1 {
+		t.Error("y should stop the run")
+	}
+	// still downloading while stopping: q asks again, y quits
+	m, _ = m.Update(key('q'))
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "quit now? y - yes") {
+		t.Errorf("no second prompt:\n%s", v)
+	}
+	if _, cmd = m.Update(key('y')); cmd == nil {
+		t.Error("y should quit")
+	}
+
+	// nothing downloading: q stops at once; ctrl+c never asks
+	var idle tea.Model = New([]string{"A - One"}, nil)
+	idle, _ = idle.Update(key('q'))
+	if !idle.(Model).stopping {
+		t.Error("q without downloads should stop at once")
+	}
+	var busy tea.Model = New([]string{"A - One"}, nil)
+	busy, _ = busy.Update(Update{Row: 0, Phase: Downloading})
+	busy, _ = busy.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !busy.(Model).stopping {
+		t.Error("ctrl+c should stop without asking")
+	}
+}
+
+func TestSkip(t *testing.T) {
+	calls := 0
+	var m tea.Model = New([]string{"A - One", "B - Two"}, nil).WithSkip(func() int { calls++; return 1 })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
+	m, _ = m.Update(Update{Row: 1, Phase: Downloading, Note: "requesting from x"})
+	if v := ansi.Strip(m.View()); strings.Contains(v, "s - skip") {
+		t.Errorf("hint without queued rows:\n%s", v)
+	}
+	m, _ = m.Update(Update{Row: 0, Phase: Downloading, Queued: true, Note: "queued at peer (1/3) · next peer in 9:59"})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "q - stop · s - skip queued peer") {
+		t.Errorf("no hint:\n%s", v)
+	}
+	_, cmd := m.Update(key('s'))
+	if cmd == nil {
+		t.Fatal("s should return a command")
+	}
+	m, _ = m.Update(cmd())
+	if v := ansi.Strip(m.View()); calls != 1 || !strings.Contains(v, "skipped 1 queued download(s), trying the next peer") {
+		t.Errorf("after s (calls %d):\n%s", calls, v)
+	}
+	m, _ = m.Update(skippedMsg{0})
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "nothing is queued at a peer") {
+		t.Errorf("zero skipped:\n%s", v)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -23,6 +24,7 @@ import (
 
 type runOptions struct {
 	csvs            []string
+	spotify         []string
 	logsFile        string
 	slskdDownloads  string
 	output          string
@@ -40,6 +42,7 @@ type runOptions struct {
 	peerCooldown    time.Duration
 	retryMissing    bool
 	includeReview   bool
+	force           bool
 }
 
 type plan int
@@ -68,50 +71,23 @@ type runner struct {
 	log      *log.Logger
 	items    []item
 	send     func(any)
+
+	// Work queues. Every queued or running job is counted in pending; when it
+	// drops to zero the view gets Finished. With keepOpen (the interactive
+	// table) the queues stay open for retries until ctx is cancelled.
+	searchQ  chan int
+	dlQ      chan dlJob
+	keepOpen bool
+	mu       sync.Mutex
+	pending  int
+	closed   bool
+
+	// withReview: download uncertain matches too. Starts as --include-review,
+	// turned on during the run with the i key.
+	withReview atomic.Bool
 }
 
-// run searches and downloads every track of the CSVs in one go, showing a live table.
-func run(ctx context.Context, g *globalFlags, o runOptions) error {
-	formats, err := g.formats()
-	if err != nil {
-		return err
-	}
-	var input []tracks.Track
-	for _, p := range o.csvs {
-		ts, err := tracks.ReadCSV(p)
-		if err != nil {
-			return err
-		}
-		input = append(input, ts...)
-	}
-	if len(input) == 0 {
-		return errors.New("no tracks in the CSV files")
-	}
-
-	client := g.client()
-	stderrf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
-	if err := ensureSlskd(ctx, client, g.slskdURL, o.slskdDownloads, stderrf); err != nil {
-		return err
-	}
-
-	lf, err := os.OpenFile(o.logsFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer lf.Close()
-	logger := log.New(lf, "", log.LstdFlags)
-	logger.Printf("=== run: %s, formats %s, state %s", strings.Join(o.csvs, ", "), formats, g.state)
-
-	unlock, err := lockState(g.state)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	store, err := results.Open(g.state)
-	if err != nil {
-		return err
-	}
-
+func newRunner(g *globalFlags, o runOptions, formats pipeline.Formats, store *results.Store, logger *log.Logger, client *slskd.Client) *runner {
 	r := &runner{
 		g: g, o: o, formats: formats, store: store, log: logger,
 		searcher: &pipeline.Searcher{
@@ -138,9 +114,79 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 				PollInterval: time.Second,
 				PerPeer:      o.perPeer,
 				PeerCooldown: o.peerCooldown,
+				Overwrite:    o.force,
 			},
 		},
 	}
+	r.withReview.Store(o.includeReview)
+	return r
+}
+
+// readInput reads the wanted tracks from the --csv and --spotify files.
+func readInput(o runOptions) ([]tracks.Track, error) {
+	var input []tracks.Track
+	for _, p := range o.csvs {
+		ts, err := tracks.ReadCSV(p)
+		if err != nil {
+			return nil, err
+		}
+		input = append(input, ts...)
+	}
+	for _, p := range o.spotify {
+		ts, err := tracks.ReadSpotify(p)
+		if err != nil {
+			return nil, err
+		}
+		input = append(input, ts...)
+	}
+	if len(input) == 0 {
+		return nil, errors.New("no tracks in the input files")
+	}
+	return input, nil
+}
+
+// run searches and downloads every input track in one go, showing a live table.
+func run(ctx context.Context, g *globalFlags, o runOptions) error {
+	formats, err := g.formats()
+	if err != nil {
+		return err
+	}
+	input, err := readInput(o)
+	if err != nil {
+		return err
+	}
+
+	client := g.client()
+	stderrf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
+	if err := ensureSlskd(ctx, client, g.slskdURL, o.slskdDownloads, stderrf); err != nil {
+		return err
+	}
+
+	if err := ensureParent(o.logsFile); err != nil {
+		return err
+	}
+	if err := ensureParent(g.state); err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(o.logsFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer lf.Close()
+	logger := log.New(lf, "", log.LstdFlags)
+	logger.Printf("=== run: %s, formats %s, state %s", strings.Join(append(append([]string{}, o.csvs...), o.spotify...), ", "), formats, g.state)
+
+	unlock, err := lockState(g.state)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	store, err := results.Open(g.state)
+	if err != nil {
+		return err
+	}
+
+	r := newRunner(g, o, formats, store, logger, client)
 	if err := r.prepare(input); err != nil {
 		return err
 	}
@@ -158,13 +204,23 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 		go func() {
 			defer wg.Done()
 			r.work(ctx)
-			r.send(tui.Finished{Interrupted: ctx.Err() != nil})
 		}()
 	}
 
 	if term.IsTerminal(int(os.Stdout.Fd())) {
-		p := tea.NewProgram(tui.New(titles, cancel, "log: "+o.logsFile).WithOutputDir(o.output), tea.WithAltScreen())
+		view := tui.New(titles, cancel).
+			WithOutputDir(o.output).
+			WithLogFile(o.logsFile, tildePath(o.logsFile)).
+			WithRetry(func(rows []int) { r.retry(ctx, rows) }).
+			WithIncludeReview(o.includeReview, func(rows []int) { r.includeReview(ctx, rows) }).
+			WithSkip(func() int {
+				n := r.dl.SkipQueued()
+				r.log.Printf("skip: %d queued download(s) moved to the next peer", n)
+				return n
+			})
+		p := tea.NewProgram(view, tea.WithAltScreen())
 		r.send = func(m any) { p.Send(m) }
+		r.keepOpen = true
 		start()
 		var final tea.Model
 		final, err = p.Run()
@@ -172,7 +228,7 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 		wg.Wait()
 		if m, ok := final.(tui.Model); ok {
 			m.Report(os.Stdout)
-			fmt.Println("log:", o.logsFile)
+			fmt.Println("log:", tildePath(o.logsFile))
 		}
 	} else {
 		plain := tui.NewPlain(os.Stdout, titles)
@@ -184,7 +240,7 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 	return err
 }
 
-// prepare merges the CSV rows into the state file and decides per unique track
+// prepare merges the input tracks into the state file and decides per unique track
 // whether to skip, download stored candidates or search.
 func (r *runner) prepare(input []tracks.Track) error {
 	return r.store.Update(func(f *results.File) {
@@ -208,22 +264,32 @@ func (r *runner) prepare(input []tracks.Track) error {
 			it := item{key: k, track: t, plan: planSearch}
 			switch res.Status {
 			case results.Downloaded:
+				if r.o.force {
+					// Download again into --output, from the stored candidates
+					// when they still fit, otherwise after a new search.
+					cands := pipeline.Filter(res.Candidates, r.formats, r.g.minBitrate)
+					status := results.Pending
+					if len(cands) > 0 {
+						status = results.Found
+						pipeline.Rank(cands, r.formats, r.g.auto)
+						it.plan, it.cands = planDownload, cands
+						it.init = tui.Update{Phase: tui.Found, Note: "found · " + quality(&cands[0])}
+					}
+					setStatus(f, k, status)
+					break
+				}
 				if _, err := os.Stat(res.File); err == nil {
 					it.plan, it.init = planSkip, tui.Update{Phase: tui.Done, Note: "already downloaded"}
 					break
 				}
 				// File is gone from the library: search again.
-				for i := range f.Results {
-					if f.Results[i].Track.Key() == k {
-						f.Results[i].Status = results.Pending
-					}
-				}
+				setStatus(f, k, results.Pending)
 			case results.Found, results.Review:
 				if res.Status == results.Review && !r.o.includeReview {
 					if r.o.retryMissing {
 						break
 					}
-					it.plan, it.init = planSkip, tui.Update{Phase: tui.NotFound, Note: uncertain(res)}
+					it.plan, it.init = planSkip, tui.Update{Phase: tui.Review, Note: uncertain(res)}
 					break
 				}
 				if cands := pipeline.Filter(res.Candidates, r.formats, r.g.minBitrate); len(cands) > 0 {
@@ -247,50 +313,145 @@ type dlJob struct {
 }
 
 // work runs searches and downloads concurrently: a track starts downloading as
-// soon as its search finds it.
+// soon as its search finds it. It returns when the queues are closed: once all
+// work is done (or, with keepOpen, once ctx is cancelled).
 func (r *runner) work(ctx context.Context) {
-	searchQ := make(chan int, len(r.items))
-	dlQ := make(chan dlJob, len(r.items))
+	r.searchQ = make(chan int, len(r.items))
+	r.dlQ = make(chan dlJob, len(r.items))
+	var initial []func()
 	for i, it := range r.items {
 		it.init.Row = i
 		r.send(it.init)
 		switch it.plan {
 		case planSearch:
-			searchQ <- i
+			initial = append(initial, func() { r.searchQ <- i })
 		case planDownload:
-			dlQ <- dlJob{row: i, cands: it.cands}
+			initial = append(initial, func() { r.dlQ <- dlJob{row: i, cands: it.cands} })
 		}
 	}
-	close(searchQ)
+	r.add(len(initial) + 1) // +1 holds the queues open while they are filled
+	for _, enqueue := range initial {
+		enqueue()
+	}
+	go func() {
+		<-ctx.Done()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.pending == 0 {
+			r.closeQueues()
+		}
+	}()
 
-	var swg, dwg sync.WaitGroup
+	var wg sync.WaitGroup
 	for range r.o.searchWorkers {
-		swg.Add(1)
+		wg.Add(1)
 		go func() {
-			defer swg.Done()
-			for i := range searchQ {
-				if ctx.Err() != nil {
-					return
+			defer wg.Done()
+			for i := range r.searchQ {
+				if ctx.Err() == nil {
+					if job, ok := r.search(ctx, i); ok && r.add(1) {
+						r.dlQ <- job
+					}
 				}
-				if job, ok := r.search(ctx, i); ok {
-					dlQ <- job
-				}
+				r.done(ctx)
 			}
 		}()
 	}
-	go func() { swg.Wait(); close(dlQ) }()
 	for range r.o.downloadWorkers {
-		dwg.Add(1)
+		wg.Add(1)
 		go func() {
-			defer dwg.Done()
-			for j := range dlQ {
+			defer wg.Done()
+			for j := range r.dlQ {
 				if ctx.Err() == nil {
 					r.download(ctx, j)
 				}
+				r.done(ctx)
 			}
 		}()
 	}
-	dwg.Wait()
+	r.done(ctx) // queues filled
+	wg.Wait()
+}
+
+// retry searches again the given rows (failed or not found ones).
+func (r *runner) retry(ctx context.Context, rows []int) {
+	if ctx.Err() != nil || !r.add(len(rows)) {
+		return
+	}
+	r.log.Printf("retry %d track(s)", len(rows))
+	for _, i := range rows {
+		r.send(tui.Update{Row: i, Phase: tui.Waiting, Note: "retry queued"})
+		r.searchQ <- i
+	}
+}
+
+// includeReview downloads the given rows (uncertain matches) from their stored
+// candidates, and makes later searches in this run download uncertain matches
+// too, as with --include-review.
+func (r *runner) includeReview(ctx context.Context, rows []int) {
+	r.withReview.Store(true)
+	r.log.Printf("including uncertain matches (%d now)", len(rows))
+	var jobs []dlJob
+	r.store.View(func(f *results.File) {
+		for _, i := range rows {
+			key := r.items[i].key
+			var cands []results.Candidate
+			for _, res := range f.Results {
+				if res.Track.Key() == key && len(res.Candidates) > 0 {
+					cands = pipeline.Filter(res.Candidates, r.formats, r.g.minBitrate)
+					break
+				}
+			}
+			if len(cands) == 0 {
+				r.send(tui.Update{Row: i, Phase: tui.Failed, Note: "no usable candidates"})
+				continue
+			}
+			pipeline.Rank(cands, r.formats, r.g.auto)
+			jobs = append(jobs, dlJob{row: i, cands: cands})
+		}
+	})
+	if len(jobs) == 0 || ctx.Err() != nil || !r.add(len(jobs)) {
+		return
+	}
+	for _, j := range jobs {
+		r.send(tui.Update{Row: j.row, Phase: tui.Found, Note: "found · " + quality(&j.cands[0])})
+		r.dlQ <- j
+	}
+}
+
+// add counts n new jobs; false when the queues are already closed.
+func (r *runner) add(n int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	r.pending += n
+	return true
+}
+
+// done marks one job finished. When nothing is left the view gets Finished,
+// and the queues are closed unless retries are still possible.
+func (r *runner) done(ctx context.Context) {
+	r.mu.Lock()
+	r.pending--
+	idle := r.pending == 0
+	if idle && (!r.keepOpen || ctx.Err() != nil) {
+		r.closeQueues()
+	}
+	r.mu.Unlock()
+	if idle {
+		r.send(tui.Finished{Interrupted: ctx.Err() != nil})
+	}
+}
+
+// closeQueues must be called with r.mu held.
+func (r *runner) closeQueues() {
+	if !r.closed {
+		r.closed = true
+		close(r.searchQ)
+		close(r.dlQ)
+	}
 }
 
 func (r *runner) search(ctx context.Context, i int) (dlJob, bool) {
@@ -307,11 +468,11 @@ func (r *runner) search(ctx context.Context, i int) (dlJob, bool) {
 	r.log.Printf("search %s  queries=%q", describe(res), res.Queries)
 
 	switch {
-	case res.Status == results.Found || (res.Status == results.Review && r.o.includeReview):
+	case res.Status == results.Found || (res.Status == results.Review && r.withReview.Load()):
 		r.send(tui.Update{Row: i, Phase: tui.Found, Note: "found · " + quality(res.Best())})
 		return dlJob{row: i, cands: res.Candidates}, true
 	case res.Status == results.Review:
-		r.send(tui.Update{Row: i, Phase: tui.NotFound, Note: uncertain(&res)})
+		r.send(tui.Update{Row: i, Phase: tui.Review, Note: uncertain(&res)})
 	case res.Status == results.Error:
 		r.send(tui.Update{Row: i, Phase: tui.Failed, Note: "search: " + res.Error})
 	default:
@@ -349,6 +510,9 @@ func (r *runner) download(ctx context.Context, j dlJob) {
 func progressUpdate(row int, p pipeline.Progress) tui.Update {
 	u := tui.Update{Row: row, Phase: tui.Downloading, Size: p.Size, Done: p.Transferred}
 	peer := p.Peer
+	if r := []rune(peer); len(r) > 16 { // keep the countdown visible in the note
+		peer = string(r[:15]) + "…"
+	}
 	if p.Candidates > 1 {
 		peer = fmt.Sprintf("%s (%d/%d)", p.Peer, p.Attempt, p.Candidates)
 	}
@@ -358,9 +522,17 @@ func progressUpdate(row int, p pipeline.Progress) tui.Update {
 	case pipeline.StageConnecting:
 		u.Note = "requesting from " + peer
 	case pipeline.StageQueued:
+		u.Queued = true
 		u.Note = "queued at " + peer
 		if p.QueuePlace > 0 {
 			u.Note += fmt.Sprintf(", #%d", p.QueuePlace)
+		}
+		if !p.GiveUpAt.IsZero() {
+			next := "next peer"
+			if p.Attempt >= p.Candidates {
+				next = "give up"
+			}
+			u.Note += fmt.Sprintf(" · %s in %s", next, mmss(time.Until(p.GiveUpAt)))
 		}
 	case pipeline.StageTransferring, pipeline.StageImporting:
 		u.Bar = true
@@ -369,6 +541,12 @@ func progressUpdate(row int, p pipeline.Progress) tui.Update {
 		}
 	}
 	return u
+}
+
+// mmss formats a countdown as m:ss.
+func mmss(d time.Duration) string {
+	s := max(0, int(d.Round(time.Second).Seconds()))
+	return fmt.Sprintf("%d:%02d", s/60, s%60)
 }
 
 func quality(c *results.Candidate) string {
@@ -388,7 +566,7 @@ func uncertain(r *results.Result) string {
 	return "uncertain match (--include-review)"
 }
 
-// mergeInput adds new CSV rows to the state and refreshes metadata of known ones.
+// mergeInput adds new input tracks to the state and refreshes metadata of known ones.
 func mergeInput(f *results.File, input []tracks.Track) {
 	have := map[string]int{}
 	for i, r := range f.Results {
@@ -397,11 +575,20 @@ func mergeInput(f *results.File, input []tracks.Track) {
 	for _, t := range input {
 		id := t.Key() + "\x00" + t.Playlist
 		if i, ok := have[id]; ok {
-			f.Results[i].Track = t // album, duration may have been fixed in the CSV
+			f.Results[i].Track = t // album, duration may have been fixed in the input
 			continue
 		}
 		have[id] = len(f.Results)
 		f.Results = append(f.Results, results.Result{Track: t, Status: results.Pending})
+	}
+}
+
+// setStatus sets the status of every playlist entry of the track.
+func setStatus(f *results.File, key string, s results.Status) {
+	for i := range f.Results {
+		if f.Results[i].Track.Key() == key {
+			f.Results[i].Status = s
+		}
 	}
 }
 

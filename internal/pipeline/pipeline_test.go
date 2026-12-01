@@ -84,6 +84,8 @@ func (f *fakeSlskd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					_ = os.MkdirAll(dir, 0o755)
 					_ = os.WriteFile(filepath.Join(dir, filepath.Base(remote)), make([]byte, size), 0o644)
 				}()
+			case "slow":
+				t.State = "Queued, Remotely" // never starts
 			case "busy":
 				t.State = "Completed, Rejected"
 				t.Exception = "Transfer rejected: Overwhelmed with requests; try again later."
@@ -205,6 +207,70 @@ func TestOverwhelmedPeerCooldown(t *testing.T) {
 	}
 	if n := fake.enqueued["busy"]; n != 1 {
 		t.Errorf("overwhelmed peer should be skipped after first rejection, got %d enqueues", n)
+	}
+}
+
+// TestSkipQueued: a download stuck in a peer's queue reports when it will give
+// up, and SkipQueued moves it to the next candidate at once.
+func TestSkipQueued(t *testing.T) {
+	tmp := t.TempDir()
+	fake := &fakeSlskd{t: t, downloadsDir: filepath.Join(tmp, "downloads"), transfers: map[string][]slskd.Transfer{}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	d := &Downloader{
+		Client: slskd.New(srv.URL, ""),
+		Config: DownloadConfig{
+			DownloadsDir: fake.downloadsDir, OutputDir: filepath.Join(tmp, "library"),
+			QueueTimeout: time.Hour, StallTimeout: time.Hour, PollInterval: 10 * time.Millisecond, PerPeer: 1,
+		},
+	}
+	if n := d.SkipQueued(); n != 0 {
+		t.Fatalf("nothing running, skipped %d", n)
+	}
+	cands := []results.Candidate{
+		{Username: "slow", Filename: `@@s\Artist\Album\Song.flac`, Size: 10, Ext: "flac"},
+		{Username: "good", Filename: `@@g\Artist\Album\Song.flac`, Size: 20, Ext: "flac"},
+	}
+	queued := make(chan Progress, 1)
+	type result struct {
+		cands []results.Candidate
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, cs, err := d.Download(context.Background(), tracks.Track{Artist: "Artist", Title: "Song"}, cands, func(p Progress) {
+			if p.Stage == StageQueued {
+				select {
+				case queued <- p:
+				default:
+				}
+			}
+		})
+		done <- result{cs, err}
+	}()
+
+	var p Progress
+	select {
+	case p = <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("never queued")
+	}
+	if p.Peer != "slow" || time.Until(p.GiveUpAt) < 59*time.Minute {
+		t.Errorf("queued progress: %+v", p)
+	}
+	if n := d.SkipQueued(); n != 1 {
+		t.Errorf("skipped %d, want 1", n)
+	}
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.cands[0].Failed != errSkipped.Error() {
+			t.Errorf("slow candidate: %+v", r.cands[0])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not move on after the skip")
 	}
 }
 

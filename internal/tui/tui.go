@@ -30,20 +30,22 @@ const (
 	Downloading              // download attempt in flight
 	Done                     // in the library
 	Failed                   // every candidate failed, or an error
-	NotFound                 // no (confident) match
+	NotFound                 // no match
+	Review                   // only an uncertain match: downloaded with --include-review
 )
 
-func (p Phase) terminal() bool { return p == Done || p == Failed || p == NotFound }
+func (p Phase) terminal() bool { return p == Done || p == Failed || p == NotFound || p == Review }
 func (p Phase) busy() bool     { return p == Searching || p == Downloading }
 
 // Update changes the state of one row. Send it to the program (or Plain).
 type Update struct {
-	Row   int
-	Phase Phase
-	Note  string // short dim hint shown on the right
-	Bar   bool   // show a progress bar instead of the note
-	Done  int64  // bytes transferred
-	Size  int64  // total bytes
+	Row    int
+	Phase  Phase
+	Note   string // short dim hint shown on the right
+	Bar    bool   // show a progress bar instead of the note
+	Queued bool   // waiting in a peer's queue: s skips to the next peer
+	Done   int64  // bytes transferred
+	Size   int64  // total bytes
 }
 
 // Finished tells the view that all work stopped.
@@ -54,11 +56,12 @@ type row struct {
 	phase      Phase
 	note       string
 	bar        bool
+	queued     bool
 	done, size int64
 }
 
 func (r *row) apply(u Update) {
-	r.phase, r.note, r.bar, r.done, r.size = u.Phase, u.Note, u.Bar, u.Done, u.Size
+	r.phase, r.note, r.bar, r.done, r.size, r.queued = u.Phase, u.Note, u.Bar, u.Done, u.Size, u.Queued
 }
 
 var (
@@ -79,11 +82,12 @@ const (
 	ShowInProgress        // found and waiting for a slot, or downloading
 	ShowDone
 	ShowFailed
+	ShowReview // uncertain matches, downloaded with --include-review
 	ShowNotFound
 	filterCount
 )
 
-var filterNames = [filterCount]string{"all", "search", "in progress", "done", "failed", "not found"}
+var filterNames = [filterCount]string{"all", "search", "in progress", "done", "failed", "review", "not found"}
 
 func (f Filter) String() string { return filterNames[f] }
 
@@ -97,6 +101,8 @@ func (f Filter) match(p Phase) bool {
 		return p == Done
 	case ShowFailed:
 		return p == Failed
+	case ShowReview:
+		return p == Review
 	case ShowNotFound:
 		return p == NotFound
 	}
@@ -115,14 +121,20 @@ type Model struct {
 	interrupted   bool
 	filter        Filter
 	outputDir     string // opened with the o key
+	logFile       string // opened with the l key
+	logLabel      string // logFile as shown in the footer
 	flash         string // short-lived message in the status line
+	flashID       int    // which flash a flashExpired message clears
 	cancel        func()
-	hint          string
+	retry         func(rows []int) // searches the rows again; enables the r key
+	include       func(rows []int) // downloads uncertain matches; enables the i key
+	includeOn     bool             // uncertain matches are downloaded (--include-review or i)
+	confirmQuit   bool             // q pressed while downloading: waiting for y / n
+	skip          func() int       // skips downloads queued at a peer; enables the s key
 }
 
-// New builds the table. cancel is called when the user asks to stop; hint is
-// shown in the footer (e.g. the log file path).
-func New(titles []string, cancel func(), hint string) Model {
+// New builds the table. cancel is called when the user asks to stop.
+func New(titles []string, cancel func()) Model {
 	rows := make([]row, len(titles))
 	for i, t := range titles {
 		rows[i].title = t
@@ -135,7 +147,6 @@ func New(titles []string, cancel func(), hint string) Model {
 		bar:    progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage()),
 		start:  time.Now(),
 		cancel: cancel,
-		hint:   hint,
 	}
 }
 
@@ -145,24 +156,139 @@ func (m Model) WithOutputDir(dir string) Model {
 	return m
 }
 
-// openDir opens a directory in the system file manager; a var for tests.
-var openDir = func(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+// WithLogFile enables the l key, which opens the log file; label is how the
+// path is shown in the footer.
+func (m Model) WithLogFile(path, label string) Model {
+	m.logFile, m.logLabel = path, label
+	return m
+}
+
+// WithRetry enables the r key: retry gets the failed and not found rows, which
+// are searched again. It is called from a goroutine, so it may block.
+func (m Model) WithRetry(retry func(rows []int)) Model {
+	m.retry = retry
+	return m
+}
+
+// WithIncludeReview enables the i key: include gets the review rows, which are
+// downloaded, and later uncertain matches are downloaded too. on tells that
+// this is already the case (--include-review). include is called from a
+// goroutine, so it may block.
+func (m Model) WithIncludeReview(on bool, include func(rows []int)) Model {
+	m.includeOn, m.include = on, include
+	return m
+}
+
+func (m Model) rowsIn(p Phase) []int {
+	var rows []int
+	for i, r := range m.rows {
+		if r.phase == p {
+			rows = append(rows, i)
+		}
 	}
+	return rows
+}
+
+// requeue marks rows as waiting again and returns the view to the running
+// state if the work had finished; the idle time does not count.
+func (m *Model) requeue(rows []int, note string) {
+	for _, i := range rows {
+		m.rows[i].phase, m.rows[i].note, m.rows[i].bar = Waiting, note, false
+	}
+	if len(rows) > 0 && !m.end.IsZero() {
+		m.start = m.start.Add(time.Since(m.end))
+		m.end, m.interrupted = time.Time{}, false
+	}
+	m.flash = ""
+}
+
+// WithSkip enables the s key: skip makes every download waiting in a peer's
+// queue move on to its next candidate and returns how many did. It is called
+// from a goroutine, so it may block.
+func (m Model) WithSkip(skip func() int) Model {
+	m.skip = skip
+	return m
+}
+
+type skippedMsg struct{ n int }
+
+func (m Model) queuedRows() int {
+	n := 0
+	for _, r := range m.rows {
+		if r.phase == Downloading && r.queued {
+			n++
+		}
+	}
+	return n
+}
+
+// quit stops the work on the first call and closes the table on the second, or
+// at once when the work is over.
+func (m Model) quit() (tea.Model, tea.Cmd) {
+	if m.stopping || !m.end.IsZero() {
+		return m, tea.Quit
+	}
+	m.stopping = true
+	if m.cancel != nil {
+		m.cancel()
+	}
+	return m, nil
+}
+
+// retryable returns the rows that r would retry.
+func (m Model) retryable() []int {
+	var rows []int
+	for i, r := range m.rows {
+		if r.phase == Failed || r.phase == NotFound {
+			rows = append(rows, i)
+		}
+	}
+	return rows
+}
+
+// openPath opens a folder in the file manager or a file in its default app;
+// a var for tests.
+var openPath = func(path string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", dir)
+		cmd = exec.Command("open", path)
 	case "windows":
-		cmd = exec.Command("explorer", dir)
+		cmd = exec.Command("explorer", path)
 	default:
-		cmd = exec.Command("xdg-open", dir)
+		cmd = exec.Command("xdg-open", path)
 	}
 	return cmd.Run()
 }
 
-type openedMsg struct{ err error }
+func openCmd(path string, dir bool) tea.Cmd {
+	return func() tea.Msg {
+		if dir {
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				return openedMsg{path, err}
+			}
+		}
+		return openedMsg{path, openPath(path)}
+	}
+}
+
+// flashFor is how long a flash message stays in the status line.
+var flashFor = 5 * time.Second
+
+type flashExpired struct{ id int }
+
+// setFlash shows msg in the status line for flashFor.
+func (m *Model) setFlash(msg string) tea.Cmd {
+	m.flashID++
+	m.flash = msg
+	id := m.flashID
+	return tea.Tick(flashFor, func(time.Time) tea.Msg { return flashExpired{id} })
+}
+
+type openedMsg struct {
+	path string
+	err  error
+}
 
 func (m Model) Init() tea.Cmd { return m.spin.Tick }
 
@@ -171,6 +297,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 	case tea.KeyMsg:
+		if m.confirmQuit {
+			switch msg.String() {
+			case "y", "Y":
+				m.confirmQuit = false
+				return m.quit()
+			case "n", "N", "esc":
+				m.confirmQuit = false
+			case "ctrl+c":
+				m.confirmQuit = false
+				return m.quit()
+			}
+			return m, nil
+		}
 		switch msg.String() {
 		case "up", "k":
 			m.offset--
@@ -187,25 +326,65 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "f":
 			m.filter = (m.filter + 1) % filterCount
 			m.offset = 0
+		case "F":
+			m.filter = (m.filter + filterCount - 1) % filterCount
+			m.offset = 0
+		case "r":
+			rows := m.retryable()
+			if m.retry == nil || m.stopping || len(rows) == 0 {
+				break
+			}
+			m.requeue(rows, "retry queued")
+			retry := m.retry
+			return m, func() tea.Msg { retry(rows); return nil }
+		case "s":
+			if m.skip == nil || m.stopping || !m.end.IsZero() {
+				break
+			}
+			skip := m.skip
+			return m, func() tea.Msg { return skippedMsg{skip()} }
+		case "i":
+			rows := m.rowsIn(Review)
+			if m.include == nil || m.stopping || (m.includeOn && len(rows) == 0) {
+				break
+			}
+			m.requeue(rows, "download queued")
+			m.includeOn = true
+			include := m.include
+			return m, tea.Batch(
+				func() tea.Msg { include(rows); return nil },
+				m.setFlash("uncertain matches are downloaded now"),
+			)
 		case "o":
 			if m.outputDir != "" {
-				dir := m.outputDir
-				return m, func() tea.Msg { return openedMsg{openDir(dir)} }
+				return m, openCmd(m.outputDir, true)
 			}
-		case "q", "ctrl+c", "esc":
-			if m.stopping || !m.end.IsZero() {
-				return m, tea.Quit
+		case "l":
+			if m.logFile != "" {
+				return m, openCmd(m.logFile, false)
 			}
-			m.stopping = true
-			if m.cancel != nil {
-				m.cancel()
+		case "q", "esc":
+			if len(m.rowsIn(Downloading)) > 0 {
+				m.confirmQuit = true
+				break
 			}
+			return m.quit()
+		case "ctrl+c":
+			return m.quit()
 		}
 		m.clamp()
 	case openedMsg:
-		m.flash = ""
 		if msg.err != nil {
-			m.flash = "cannot open " + m.outputDir + ": " + msg.err.Error()
+			return m, m.setFlash("cannot open " + msg.path + ": " + msg.err.Error())
+		}
+	case skippedMsg:
+		if msg.n == 0 {
+			return m, m.setFlash("nothing is queued at a peer")
+		}
+		return m, m.setFlash(fmt.Sprintf("skipped %d queued download(s), trying the next peer", msg.n))
+	case flashExpired:
+		if msg.id == m.flashID {
+			m.flash = ""
 		}
 	case Update:
 		if msg.Row >= 0 && msg.Row < len(m.rows) {
@@ -263,9 +442,12 @@ func (m Model) View() string {
 		b.WriteByte('\n')
 	}
 	if len(vis) == 0 {
-		b.WriteString(dim.Render(fmt.Sprintf("no tracks: %s (f to change)", m.filter)))
+		b.WriteString(dim.Render(fmt.Sprintf("no tracks: %s (f - change filter)", m.filter)))
 		b.WriteByte('\n')
 	}
+	// Pin the footer to the bottom of the terminal.
+	shown := max(1, min(h, len(vis)-m.offset))
+	b.WriteString(strings.Repeat("\n", max(0, m.height-footerLines-shown)))
 	b.WriteString(dim.Render(strings.Repeat("─", w)))
 	b.WriteByte('\n')
 	elapsed := time.Since(m.start)
@@ -276,7 +458,12 @@ func (m Model) View() string {
 	b.WriteByte('\n')
 	b.WriteString(ansi.Truncate(m.keysLine(len(vis), h), w, "…"))
 	b.WriteByte('\n')
-	b.WriteString(dim.Render(runewidth.Truncate(m.statusLine(), w, "…")))
+	status := runewidth.Truncate(m.statusLine(), w, "…")
+	if m.confirmQuit {
+		b.WriteString(yellow.Bold(true).Render(status))
+	} else {
+		b.WriteString(dim.Render(status))
+	}
 	return b.String()
 }
 
@@ -295,27 +482,44 @@ func (m Model) keysLine(n, h int) string {
 			opts[f] = dim.Render(f.String())
 		}
 	}
-	parts = append(parts, dim.Render("f - show [")+strings.Join(opts, dim.Render("|"))+dim.Render("] only"))
+	parts = append(parts, dim.Render("f/F - show [")+strings.Join(opts, dim.Render("|"))+dim.Render("] only"))
 	return strings.Join(parts, dim.Render(" · "))
 }
 
 func (m Model) statusLine() string {
+	if m.confirmQuit {
+		n := len(m.rowsIn(Downloading))
+		what := "stop"
+		if m.stopping {
+			what = "quit now"
+		}
+		return fmt.Sprintf("%d download(s) in progress — %s? y - yes · n/esc - no", n, what)
+	}
 	var parts []string
 	switch {
 	case !m.end.IsZero() && m.interrupted:
-		parts = append(parts, "stopped — run again to continue", "q quit")
+		parts = append(parts, "stopped — run again to continue", "q - quit")
 	case !m.end.IsZero():
-		parts = append(parts, "finished", "q quit")
+		parts = append(parts, "finished", "q - quit")
 	case m.stopping:
-		parts = append(parts, "stopping… (q again to quit now)")
+		parts = append(parts, "stopping… (q - quit now)")
 	default:
-		parts = append(parts, "q stop")
+		parts = append(parts, "q - stop")
+	}
+	if m.retry != nil && !m.stopping && len(m.retryable()) > 0 {
+		parts = append(parts, "r - retry failed/not found")
+	}
+	if m.skip != nil && !m.stopping && m.queuedRows() > 0 {
+		parts = append(parts, "s - skip queued peer")
+	}
+	if m.include != nil && !m.stopping && (!m.includeOn || len(m.rowsIn(Review)) > 0) {
+		parts = append(parts, "i - download uncertain")
 	}
 	if m.outputDir != "" {
 		parts = append(parts, "o - open "+m.outputDir)
 	}
-	if m.hint != "" {
-		parts = append(parts, m.hint)
+	if m.logFile != "" {
+		parts = append(parts, "l - open log "+m.logLabel)
 	}
 	if m.flash != "" {
 		parts = append([]string{m.flash}, parts...) // first, so it is not truncated
@@ -343,7 +547,7 @@ func (m Model) renderRow(i, idxW, w int) string {
 		icon = green.Render("✓")
 	case r.phase == Failed:
 		icon = red.Render("✗")
-	case r.phase == NotFound:
+	case r.phase == NotFound || r.phase == Review:
 		icon = yellow.Render("?")
 	case r.phase == Found:
 		icon = cyan.Render("•")
@@ -399,7 +603,7 @@ func (m Model) Report(w io.Writer) {
 	for _, sec := range []struct {
 		phase Phase
 		name  string
-	}{{Failed, "Failed"}, {NotFound, "Not found"}} {
+	}{{Failed, "Failed"}, {Review, "Review (download with --include-review)"}, {NotFound, "Not found"}} {
 		var lines []string
 		for i, r := range m.rows {
 			if r.phase == sec.phase {
@@ -422,19 +626,21 @@ func (m Model) Report(w io.Writer) {
 
 // Summary is the footer line: totals and elapsed time.
 func Summary(phases []Phase, elapsed time.Duration) string {
-	var done, failed, missing int
+	var done, failed, review, missing int
 	for _, p := range phases {
 		switch p {
 		case Done:
 			done++
 		case Failed:
 			failed++
+		case Review:
+			review++
 		case NotFound:
 			missing++
 		}
 	}
-	return fmt.Sprintf("Total: %d/%d, Downloaded: %d, Failed: %d, Not found: %d, Time elapsed: %s",
-		done+failed+missing, len(phases), done, failed, missing, clock(elapsed))
+	return fmt.Sprintf("Total: %d/%d, Downloaded: %d, Failed: %d, Review: %d, Not found: %d, Time elapsed: %s",
+		done+failed+review+missing, len(phases), done, failed, review, missing, clock(elapsed))
 }
 
 func clock(d time.Duration) string {
@@ -487,7 +693,7 @@ func (p *Plain) Send(msg any) {
 		r.apply(msg)
 		if !was && r.phase.terminal() {
 			p.closed++
-			icon := map[Phase]string{Done: "✓", Failed: "✗", NotFound: "?"}[r.phase]
+			icon := map[Phase]string{Done: "✓", Failed: "✗", NotFound: "?", Review: "?"}[r.phase]
 			line := fmt.Sprintf("[%d/%d] %s %s", p.closed, len(p.rows), icon, r.title)
 			if r.note != "" {
 				line += "  (" + r.note + ")"

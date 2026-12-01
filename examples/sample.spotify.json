@@ -1,0 +1,113 @@
+{
+  "playlists": [
+    {
+      "name": "CC Focus",
+      "lastModifiedDate": "2026-11-20",
+      "items": [
+        {
+          "track": {
+            "trackName": "Monkeys Spinning Monkeys",
+            "artistName": "Kevin MacLeod",
+            "albumName": "",
+            "trackUri": "spotify:track:example0000000000000001"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-20"
+        },
+        {
+          "track": {
+            "trackName": "Sneaky Snitch",
+            "artistName": "Kevin MacLeod",
+            "albumName": "",
+            "trackUri": "spotify:track:example0000000000000002"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-20"
+        },
+        {
+          "track": {
+            "trackName": "Night Owl",
+            "artistName": "Broke For Free",
+            "albumName": "Directionless EP",
+            "trackUri": "spotify:track:example0000000000000003"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-20"
+        },
+        {
+          "track": {
+            "trackName": "Candlepower",
+            "artistName": "Chris Zabriskie",
+            "albumName": "",
+            "trackUri": "spotify:track:example0000000000000004"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-20"
+        }
+      ],
+      "description": "Creative Commons: Kevin MacLeod, Chris Zabriskie (CC BY 4.0), Broke For Free (CC BY 3.0)",
+      "numberOfFollowers": 0
+    },
+    {
+      "name": "CC Rock",
+      "lastModifiedDate": "2026-11-21",
+      "items": [
+        {
+          "track": {
+            "trackName": "Discipline",
+            "artistName": "Nine Inch Nails",
+            "albumName": "The Slip",
+            "trackUri": "spotify:track:example0000000000000005"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-21"
+        },
+        {
+          "track": {
+            "trackName": "34 Ghosts IV",
+            "artistName": "Nine Inch Nails",
+            "albumName": "Ghosts I-IV",
+            "trackUri": "spotify:track:example0000000000000006"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-21"
+        },
+        {
+          "track": {
+            "trackName": "Code Monkey",
+            "artistName": "Jonathan Coulton",
+            "albumName": "Thing a Week III",
+            "trackUri": "spotify:track:example0000000000000007"
+          },
+          "episode": null,
+          "audiobook": null,
+          "localTrack": null,
+          "addedDate": "2026-11-21"
+        },
+        {
+          "track": null,
+          "episode": null,
+          "audiobook": null,
+          "localTrack": {
+            "uri": "spotify:local:Brad+Sucks:I+Don%27t+Know+What+I%27m+Doing:Making+Me+Nervous:0"
+          },
+          "addedDate": "2026-11-21"
+        }
+      ],
+      "description": "Creative Commons: Nine Inch Nails (CC BY-NC-SA 3.0), Jonathan Coulton (CC BY-NC 3.0), Brad Sucks (CC BY-SA)",
+      "numberOfFollowers": 0
+    }
+  ]
+}

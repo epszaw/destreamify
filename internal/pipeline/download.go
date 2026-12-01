@@ -30,6 +30,7 @@ type DownloadConfig struct {
 	PerPeer      int           // max simultaneous transfers from one peer (default 1)
 	PeerCooldown time.Duration // skip a peer this long after it was overwhelmed/unreachable
 	LocateWait   time.Duration // how long to wait for slskd to move a finished file (default 30s)
+	Overwrite    bool          // replace a file already at the destination (otherwise it is kept)
 }
 
 // Downloader fetches candidates through slskd and moves them into the library.
@@ -43,6 +44,51 @@ type Downloader struct {
 	mu       sync.Mutex
 	active   map[string]int       // username -> transfers in flight
 	cooldown map[string]time.Time // username -> skip until
+	waiting  map[*skipper]bool    // fetches that SkipQueued can abort
+}
+
+// skipper lets SkipQueued abort one fetch while it waits in a peer's queue.
+type skipper struct {
+	ch     chan struct{} // closed to skip
+	queued bool          // waiting in the peer's queue (guarded by Downloader.mu)
+}
+
+func (d *Downloader) watchSkip() (*skipper, func()) {
+	sk := &skipper{ch: make(chan struct{})}
+	d.mu.Lock()
+	if d.waiting == nil {
+		d.waiting = map[*skipper]bool{}
+	}
+	d.waiting[sk] = true
+	d.mu.Unlock()
+	return sk, func() {
+		d.mu.Lock()
+		delete(d.waiting, sk)
+		d.mu.Unlock()
+	}
+}
+
+func (d *Downloader) setQueued(sk *skipper, queued bool) {
+	d.mu.Lock()
+	sk.queued = queued
+	d.mu.Unlock()
+}
+
+// SkipQueued makes every download that is waiting in a peer's queue, with no
+// bytes received yet, give up on that peer and move on to its next candidate,
+// as when --queue-timeout runs out. It returns how many were skipped.
+func (d *Downloader) SkipQueued() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for sk := range d.waiting {
+		if sk.queued {
+			close(sk.ch)
+			delete(d.waiting, sk)
+			n++
+		}
+	}
+	return n
 }
 
 func (d *Downloader) logf(format string, args ...any) {
@@ -109,7 +155,8 @@ type Progress struct {
 	Peer        string
 	Attempt     int // 1-based number of the candidate being tried
 	Candidates  int
-	QueuePlace  int // place in the peer's queue when known
+	QueuePlace  int       // place in the peer's queue when known
+	GiveUpAt    time.Time // StageQueued: when --queue-timeout moves on to the next candidate
 	Transferred int64
 	Size        int64
 }
@@ -158,16 +205,16 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 		c := &cands[idx]
 		attempts++
 		base := Progress{Peer: c.Username, Attempt: attempts, Candidates: len(cands), Size: c.Size}
-		rep := func(s Stage, place int, done int64) {
+		rep := func(s Stage, place int, done int64, giveUp time.Time) {
 			p := base
-			p.Stage, p.QueuePlace, p.Transferred = s, place, done
+			p.Stage, p.QueuePlace, p.Transferred, p.GiveUpAt = s, place, done, giveUp
 			report(p)
 		}
-		rep(StageConnecting, 0, 0)
+		rep(StageConnecting, 0, 0, time.Time{})
 		local, err := d.fetch(ctx, c, rep)
 		d.release(c.Username, err)
 		if err == nil {
-			rep(StageImporting, 0, c.Size)
+			rep(StageImporting, 0, c.Size, time.Time{})
 			dest, err := d.importFile(t, local, c.Ext)
 			if err != nil {
 				return "", cands, err
@@ -186,9 +233,10 @@ var (
 	errQueueTimeout = errors.New("queued too long")
 	errStalled      = errors.New("transfer stalled")
 	errVanished     = errors.New("transfer disappeared from slskd")
+	errSkipped      = errors.New("skipped while queued")
 )
 
-func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(Stage, int, int64)) (string, error) {
+func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(Stage, int, int64, time.Time)) (string, error) {
 	// Leftovers from earlier runs: reuse a success, clear failures, follow active ones.
 	active := false
 	existing, err := d.Client.UserDownloads(ctx, c.Username)
@@ -223,11 +271,19 @@ func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(S
 	lastBytes := int64(-1)
 	ticker := time.NewTicker(d.Config.PollInterval)
 	defer ticker.Stop()
+	sk, unwatch := d.watchSkip()
+	defer unwatch()
+	transferID := ""
 
 	for {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
+		case <-sk.ch:
+			if transferID != "" {
+				d.cancel(c.Username, transferID)
+			}
+			return "", errSkipped
 		case <-ticker.C:
 		}
 		now := time.Now()
@@ -250,6 +306,9 @@ func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(S
 			}
 			continue
 		}
+		transferID = t.ID
+		queued := !t.Completed() && !t.InProgress()
+		d.setQueued(sk, queued)
 
 		switch {
 		case t.Succeeded():
@@ -262,7 +321,7 @@ func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(S
 			}
 			return "", errors.New(reason)
 		case t.InProgress():
-			rep(StageTransferring, 0, t.BytesTransferred)
+			rep(StageTransferring, 0, t.BytesTransferred, time.Time{})
 			if t.BytesTransferred != lastBytes {
 				lastBytes, lastProgress = t.BytesTransferred, now
 			} else if now.Sub(lastProgress) > d.Config.StallTimeout {
@@ -270,7 +329,7 @@ func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(S
 				return "", errStalled
 			}
 		default: // Requested, Queued, Initializing
-			rep(StageQueued, t.PlaceInQueue, 0)
+			rep(StageQueued, t.PlaceInQueue, 0, start.Add(d.Config.QueueTimeout))
 			lastProgress = now
 			if now.Sub(start) > d.Config.QueueTimeout {
 				d.cancel(c.Username, t.ID)
@@ -360,7 +419,7 @@ func (d *Downloader) locate(c *results.Candidate) (string, error) {
 func (d *Downloader) importFile(t tracks.Track, src, ext string) (string, error) {
 	dest := d.Destination(t, ext)
 
-	if _, err := os.Stat(dest); err == nil {
+	if _, err := os.Stat(dest); err == nil && !d.Config.Overwrite {
 		return dest, nil // already there; leave the download where it is
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {

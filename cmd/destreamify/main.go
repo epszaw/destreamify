@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -63,19 +64,31 @@ func main() {
 	g := &globalFlags{}
 	var o runOptions
 	root := &cobra.Command{
-		Use:   "destreamify --csv playlist.csv",
+		Use:   "destreamify (--csv playlist.csv | --spotify my_spotify_data)",
 		Short: "Turn streaming playlists into local files via Soulseek",
 		Long: `Reads playlists from CSV (columns: artist, title, [album], [duration|duration_ms], [playlist];
-Exportify exports work as-is), searches every track on Soulseek through slskd and downloads
-it into --output as soon as it is found. Progress is shown as a live table; details go
-to the log file. Runs are resumable: tracks already downloaded are skipped.`,
-		Example: `  destreamify --csv examples/top10.csv
-  destreamify --csv a.csv,b.csv --format mp3,flac`,
-		Args:          cobra.NoArgs,
-		SilenceUsage:  true,
+Exportify exports work as-is) and/or from a Spotify account data export (YourLibrary.json
+with liked songs, Playlist*.json with your playlists, or the unpacked export folder),
+searches every track on Soulseek through slskd and downloads it into --output as soon as
+it is found. Progress is shown as a live table; details go to the log file. Runs are
+resumable: tracks already downloaded are skipped.`,
+		Example: `  destreamify --csv examples/cc.csv
+  destreamify --csv a.csv,b.csv --format mp3,flac
+  destreamify --spotify ~/Downloads/my_spotify_data
+  destreamify --spotify YourLibrary.json,Playlist1.json`,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if f := cmd.Flag("state"); f != nil && f.Changed {
+				return nil
+			}
+			return migrateLegacyState(g.state, func(format string, args ...any) {
+				fmt.Fprintf(os.Stderr, format+"\n", args...)
+			})
+		},
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if len(o.csvs) == 0 {
+			if len(o.csvs) == 0 && len(o.spotify) == 0 {
 				return cmd.Help()
 			}
 			return run(cmd.Context(), g, o)
@@ -83,7 +96,8 @@ to the log file. Runs are resumable: tracks already downloaded are skipped.`,
 	}
 	f := root.Flags()
 	f.StringSliceVar(&o.csvs, "csv", nil, "playlist CSV file(s), comma-separated or repeated")
-	f.StringVar(&o.logsFile, "logs-file", "logs.txt", "file for errors and the detailed log")
+	f.StringSliceVar(&o.spotify, "spotify", nil, "Spotify account data export: YourLibrary.json, Playlist*.json or the unpacked folder; comma-separated or repeated")
+	f.StringVar(&o.logsFile, "logs-file", filepath.Join(dataDir(), logsName), "file for errors and the detailed log")
 	f.StringVarP(&o.output, "output", "o", "./downloads", "where to put downloaded files")
 	f.BoolVar(&o.flat, "flat", false, "put all files into --output without Artist/Album subfolders")
 	f.StringVar(&o.slskdDownloads, "slskd-downloads", "data/slskd/downloads", "slskd downloads directory on this machine (mounted from docker)")
@@ -100,9 +114,10 @@ to the log file. Runs are resumable: tracks already downloaded are skipped.`,
 	f.DurationVar(&o.peerCooldown, "peer-cooldown", 10*time.Minute, "skip a peer this long after it was overwhelmed or unreachable")
 	f.BoolVar(&o.retryMissing, "retry-missing", false, "search again tracks that were not found (or uncertain) in earlier runs")
 	f.BoolVar(&o.includeReview, "include-review", false, "also download uncertain matches")
+	f.BoolVar(&o.force, "force", false, "download again tracks downloaded in earlier runs, overwriting files in --output")
 	root.PersistentFlags().StringVar(&g.slskdURL, "slskd-url", envOr("SLSKD_URL", "http://localhost:5030"), "slskd base URL (env SLSKD_URL)")
 	root.PersistentFlags().StringVar(&g.apiKey, "api-key", "", "slskd API key (default: env SLSKD_API_KEY or .env)")
-	root.PersistentFlags().StringVar(&g.state, "state", "destreamify.json", "state file with search/download results")
+	root.PersistentFlags().StringVar(&g.state, "state", filepath.Join(dataDir(), stateName), "state file with search/download results")
 	root.PersistentFlags().StringVar(&g.format, "format", "flac,mp3", "allowed formats, best first; * = any other audio format (e.g. mp3,flac,*)")
 	root.PersistentFlags().IntVar(&g.minBitrate, "min-bitrate", 192, "drop lossy files below this bitrate in kbps (0 = keep all)")
 	root.PersistentFlags().Float64Var(&g.auto, "auto", 0.85, "score threshold for a confident match")

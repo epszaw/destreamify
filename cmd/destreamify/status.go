@@ -17,7 +17,7 @@ func statusCmd(g *globalFlags) *cobra.Command {
 		Short: "Show playlist coverage from the state file",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if _, err := os.Stat(g.state); err != nil {
-				return fmt.Errorf("state file %s: %w (run destreamify --csv first)", g.state, err)
+				return fmt.Errorf("state file %s: %w (run destreamify --csv or --spotify first)", g.state, err)
 			}
 			store, err := results.Open(g.state)
 			if err != nil {
