@@ -145,6 +145,56 @@ func readInput(o runOptions) ([]tracks.Track, error) {
 	return input, nil
 }
 
+// playlists lists the playlists of the input in order of first appearance.
+func playlists(input []tracks.Track) []tui.Playlist {
+	var out []tui.Playlist
+	idx := map[string]int{}
+	for _, t := range input {
+		i, ok := idx[t.Playlist]
+		if !ok {
+			i = len(out)
+			idx[t.Playlist] = i
+			out = append(out, tui.Playlist{Name: t.Playlist})
+		}
+		out[i].Tracks++
+	}
+	return out
+}
+
+// keepPlaylists returns the tracks of the selected playlists.
+func keepPlaylists(input []tracks.Track, pls []tui.Playlist, sel []bool) []tracks.Track {
+	keep := map[string]bool{}
+	for i, p := range pls {
+		keep[p.Name] = sel[i]
+	}
+	var out []tracks.Track
+	for _, t := range input {
+		if keep[t.Playlist] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// pickPlaylists lets the user choose the playlists to download in a
+// full-screen list. With a single playlist there is nothing to choose.
+// ok is false when the user quit.
+func pickPlaylists(input []tracks.Track) ([]tracks.Track, bool, error) {
+	pls := playlists(input)
+	if len(pls) < 2 {
+		return input, true, nil
+	}
+	final, err := tea.NewProgram(tui.NewPicker(pls), tea.WithAltScreen()).Run()
+	if err != nil {
+		return nil, false, err
+	}
+	sel, ok := final.(tui.Picker).Selected()
+	if !ok {
+		return nil, false, nil
+	}
+	return keepPlaylists(input, pls, sel), true, nil
+}
+
 // run searches and downloads every input track in one go, showing a live table.
 func run(ctx context.Context, g *globalFlags, o runOptions) error {
 	formats, err := g.formats()
@@ -154,6 +204,15 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 	input, err := readInput(o)
 	if err != nil {
 		return err
+	}
+	if len(o.spotify) > 0 && term.IsTerminal(int(os.Stdout.Fd())) {
+		var ok bool
+		if input, ok, err = pickPlaylists(input); err != nil {
+			return err
+		} else if !ok {
+			fmt.Println("cancelled, nothing downloaded")
+			return nil
+		}
 	}
 
 	client := g.client()

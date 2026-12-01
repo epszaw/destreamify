@@ -313,3 +313,20 @@ func TestProgressUpdateCountdown(t *testing.T) {
 		t.Errorf("last candidate: %q", u.Note)
 	}
 }
+
+func TestPlaylists(t *testing.T) {
+	input := []tracks.Track{
+		{Artist: "A", Title: "1", Playlist: "Liked Songs"},
+		{Artist: "B", Title: "2", Playlist: "CC Rock"},
+		{Artist: "C", Title: "3", Playlist: "Liked Songs"},
+		{Artist: "D", Title: "4", Playlist: "CC Focus"},
+	}
+	pls := playlists(input)
+	if len(pls) != 3 || pls[0] != (tui.Playlist{Name: "Liked Songs", Tracks: 2}) || pls[2].Name != "CC Focus" {
+		t.Fatalf("playlists: %+v", pls)
+	}
+	got := keepPlaylists(input, pls, []bool{true, false, true})
+	if len(got) != 3 || got[0].Title != "1" || got[1].Title != "3" || got[2].Title != "4" {
+		t.Errorf("kept: %+v", got)
+	}
+}

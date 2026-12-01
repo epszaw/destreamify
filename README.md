@@ -115,6 +115,22 @@ Spotify gives you a copy of your data without any API keys or third-party servic
 | `YourLibrary.json` | liked songs (`tracks`); saved albums, artists and podcasts are ignored | `Liked Songs` |
 | `Playlist1.json`, `Playlist2.json`… | playlists you created or collaborate on, including local files added to them; podcast episodes are skipped | the playlist's own name |
 
+Before the download starts, a full-screen list of the playlists in the input lets you choose what to fetch:
+
+```
+Choose playlists to download
+
+  [x] Liked Songs                                          120 tracks
+> [ ] CC Focus                                               4 tracks
+  [x] CC Rock                                                4 tracks
+
+─────────────────────────────────────────────────────────────────────
+Selected: 2/3 playlists, 124 tracks
+↑/↓, j/k - move · space - select · enter - start · q - quit
+```
+
+Every playlist starts selected. `space` toggles the one under the cursor, `enter` starts the download, `q` or Esc quits without downloading. PgUp/PgDn (`[` / `]`) and Home/End jump through long lists. Playlists from `--csv` files given in the same run are listed too. The list is skipped when there is only one playlist or when stdout is not a terminal; then everything is downloaded.
+
 For a folder, `--spotify` reads `YourLibrary.json` and every `Playlist*.json` in it (or in its `Spotify Account Data` subfolder). Other files of the export are not touched.
 
 The export has no track durations, so the duration check in matching is skipped for these tracks. Playlists you only follow are not in the export: copy their tracks into a playlist of your own in Spotify first.
