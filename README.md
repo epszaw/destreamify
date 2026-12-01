@@ -33,7 +33,7 @@ docker compose up -d    # starts slskd on http://localhost:5030
 
 **CSV:** needs a header with `artist` and `title`. `album`, `duration` and `playlist` columns are optional.
 
-**Spotify:** request **Account data** at [spotify.com/account/privacy](https://www.spotify.com/account/privacy/), unpack the archive and pass the folder (or `YourLibrary.json` / `Playlist*.json`). Before downloading, you pick the playlists to fetch.
+**Spotify:** request **Account data** at [spotify.com/account/privacy](https://www.spotify.com/account/privacy/), unpack the archive and pass the folder (or `YourLibrary.json` / `Playlist*.json`). Before downloading, you pick the playlists to fetch. Step by step guide, file contents and limits: [docs/spotify.md](docs/spotify.md).
 
 Progress is a live table:
 
