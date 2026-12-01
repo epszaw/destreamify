@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,12 +50,13 @@ type Downloader struct {
 
 // skipper lets SkipQueued abort one fetch while it waits in a peer's queue.
 type skipper struct {
+	key    string        // tracks.Track.Key of the download
 	ch     chan struct{} // closed to skip
 	queued bool          // waiting in the peer's queue (guarded by Downloader.mu)
 }
 
-func (d *Downloader) watchSkip() (*skipper, func()) {
-	sk := &skipper{ch: make(chan struct{})}
+func (d *Downloader) watchSkip(key string) (*skipper, func()) {
+	sk := &skipper{key: key, ch: make(chan struct{})}
 	d.mu.Lock()
 	if d.waiting == nil {
 		d.waiting = map[*skipper]bool{}
@@ -76,13 +78,14 @@ func (d *Downloader) setQueued(sk *skipper, queued bool) {
 
 // SkipQueued makes every download that is waiting in a peer's queue, with no
 // bytes received yet, give up on that peer and move on to its next candidate,
-// as when --queue-timeout runs out. It returns how many were skipped.
-func (d *Downloader) SkipQueued() int {
+// as when --queue-timeout runs out. With keys (tracks.Track.Key), only those
+// tracks are skipped. It returns how many downloads were skipped.
+func (d *Downloader) SkipQueued(keys ...string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := 0
 	for sk := range d.waiting {
-		if sk.queued {
+		if sk.queued && (len(keys) == 0 || slices.Contains(keys, sk.key)) {
 			close(sk.ch)
 			delete(d.waiting, sk)
 			n++
@@ -211,7 +214,7 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 			report(p)
 		}
 		rep(StageConnecting, 0, 0, time.Time{})
-		local, err := d.fetch(ctx, c, rep)
+		local, err := d.fetch(ctx, t.Key(), c, rep)
 		d.release(c.Username, err)
 		if err == nil {
 			rep(StageImporting, 0, c.Size, time.Time{})
@@ -236,7 +239,7 @@ var (
 	errSkipped      = errors.New("skipped while queued")
 )
 
-func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(Stage, int, int64, time.Time)) (string, error) {
+func (d *Downloader) fetch(ctx context.Context, key string, c *results.Candidate, rep func(Stage, int, int64, time.Time)) (string, error) {
 	// Leftovers from earlier runs: reuse a success, clear failures, follow active ones.
 	active := false
 	existing, err := d.Client.UserDownloads(ctx, c.Username)
@@ -271,7 +274,7 @@ func (d *Downloader) fetch(ctx context.Context, c *results.Candidate, rep func(S
 	lastBytes := int64(-1)
 	ticker := time.NewTicker(d.Config.PollInterval)
 	defer ticker.Stop()
-	sk, unwatch := d.watchSkip()
+	sk, unwatch := d.watchSkip(key)
 	defer unwatch()
 	transferID := ""
 

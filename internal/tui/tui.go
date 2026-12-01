@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +73,8 @@ var (
 	yellow = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
 	cyan   = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 	active = lipgloss.NewStyle().Bold(true)
+
+	selectedRow = lipgloss.NewStyle().Reverse(true)
 )
 
 // Filter limits the table to tracks in one state.
@@ -127,13 +130,14 @@ type Model struct {
 	flash         string // short-lived message in the status line
 	flashID       int    // which flash a flashExpired message clears
 	cancel        func()
-	retry         func(rows []int) // searches the rows again; enables the r key
-	include       func(rows []int) // downloads uncertain matches; enables the i key
-	includeOn     bool             // uncertain matches are downloaded (--include-review or i)
-	confirmQuit   bool             // q pressed while downloading: waiting for y / n
-	skip          func() int       // skips downloads queued at a peer; enables the s key
-	query         string           // full-text filter on titles, set with /
-	editing       bool             // typing the query: keys go to it
+	retry         func(rows []int)           // searches the rows again; enables the r key
+	include       func(rows []int, all bool) // downloads uncertain matches; enables the i key
+	includeOn     bool                       // uncertain matches are downloaded (--include-review or i)
+	confirmQuit   bool                       // q pressed while downloading: waiting for y / n
+	skip          func(rows []int) int       // skips downloads queued at a peer (nil rows: all); enables the s key
+	sel           int                        // selected row (index into rows), -1 for none
+	query         string                     // full-text filter on titles, set with /
+	editing       bool                       // typing the query: keys go to it
 }
 
 // New builds the table. cancel is called when the user asks to stop.
@@ -150,6 +154,7 @@ func New(titles []string, cancel func()) Model {
 		bar:    progress.New(progress.WithDefaultGradient(), progress.WithoutPercentage()),
 		start:  time.Now(),
 		cancel: cancel,
+		sel:    -1,
 	}
 }
 
@@ -174,10 +179,10 @@ func (m Model) WithRetry(retry func(rows []int)) Model {
 }
 
 // WithIncludeReview enables the i key: include gets the review rows, which are
-// downloaded, and later uncertain matches are downloaded too. on tells that
-// this is already the case (--include-review). include is called from a
-// goroutine, so it may block.
-func (m Model) WithIncludeReview(on bool, include func(rows []int)) Model {
+// downloaded. all tells that later uncertain matches are downloaded too; it is
+// false when only the selected row is. on tells that this is already the case
+// (--include-review). include is called from a goroutine, so it may block.
+func (m Model) WithIncludeReview(on bool, include func(rows []int, all bool)) Model {
 	m.includeOn, m.include = on, include
 	return m
 }
@@ -205,10 +210,11 @@ func (m *Model) requeue(rows []int, note string) {
 	m.flash = ""
 }
 
-// WithSkip enables the s key: skip makes every download waiting in a peer's
-// queue move on to its next candidate and returns how many did. It is called
-// from a goroutine, so it may block.
-func (m Model) WithSkip(skip func() int) Model {
+// WithSkip enables the s key: skip makes the downloads of rows (every download
+// when rows is nil) that wait in a peer's queue move on to their next
+// candidate, and returns how many did. It is called from a goroutine, so it
+// may block.
+func (m Model) WithSkip(skip func(rows []int) int) Model {
 	m.skip = skip
 	return m
 }
@@ -320,26 +326,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "/":
 			m.editing = true
 		case "up", "k":
-			m.offset--
+			m.moveCursor(-1)
 		case "down", "j":
-			m.offset++
+			m.moveCursor(1)
 		case "[", "pgup":
-			m.offset -= m.listHeight()
+			m.page(-1)
 		case "]", "pgdown", " ":
-			m.offset += m.listHeight()
+			m.page(1)
 		case "home", "g":
-			m.offset = 0
+			m.jump(false)
 		case "end", "G":
-			m.offset = len(m.rows)
+			m.jump(true)
 		case "f":
-			m.filter = (m.filter + 1) % filterCount
-			m.offset = 0
+			m.setFilter((m.filter + 1) % filterCount)
 		case "F":
-			m.filter = (m.filter + filterCount - 1) % filterCount
-			m.offset = 0
+			m.setFilter((m.filter + filterCount - 1) % filterCount)
 		case "r":
+			if m.retry == nil || m.stopping {
+				break
+			}
 			rows := m.retryable()
-			if m.retry == nil || m.stopping || len(rows) == 0 {
+			if sel := m.selected(); sel >= 0 {
+				if p := m.rows[sel].phase; p != Failed && p != NotFound {
+					return m, m.setFlash("r: the selected track has not failed")
+				}
+				rows = []int{sel}
+			}
+			if len(rows) == 0 {
 				break
 			}
 			m.requeue(rows, "retry queued")
@@ -349,18 +362,37 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.skip == nil || m.stopping || !m.end.IsZero() {
 				break
 			}
+			var rows []int
+			if sel := m.selected(); sel >= 0 {
+				if r := m.rows[sel]; r.phase != Downloading || !r.queued {
+					return m, m.setFlash("s: the selected track is not queued at a peer")
+				}
+				rows = []int{sel}
+			}
 			skip := m.skip
-			return m, func() tea.Msg { return skippedMsg{skip()} }
+			return m, func() tea.Msg { return skippedMsg{skip(rows)} }
 		case "i":
+			if m.include == nil || m.stopping {
+				break
+			}
+			if sel := m.selected(); sel >= 0 {
+				if m.rows[sel].phase != Review {
+					return m, m.setFlash("i: the selected track is not an uncertain match")
+				}
+				rows := []int{sel}
+				m.requeue(rows, "download queued")
+				include := m.include
+				return m, func() tea.Msg { include(rows, false); return nil }
+			}
 			rows := m.rowsIn(Review)
-			if m.include == nil || m.stopping || (m.includeOn && len(rows) == 0) {
+			if m.includeOn && len(rows) == 0 {
 				break
 			}
 			m.requeue(rows, "download queued")
 			m.includeOn = true
 			include := m.include
 			return m, tea.Batch(
-				func() tea.Msg { include(rows); return nil },
+				func() tea.Msg { include(rows, true); return nil },
 				m.setFlash("uncertain matches are downloaded now"),
 			)
 		case "o":
@@ -372,6 +404,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, openCmd(m.logFile, false)
 			}
 		case "q", "esc":
+			if msg.String() == "esc" && m.sel >= 0 {
+				m.sel = -1
+				break
+			}
 			if msg.String() == "esc" && m.query != "" {
 				m.query, m.offset = "", 0
 				break
@@ -393,6 +429,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.n == 0 {
 			return m, m.setFlash("nothing is queued at a peer")
 		}
+		if msg.n == 1 {
+			return m, m.setFlash("skipped 1 queued download, trying the next peer")
+		}
 		return m, m.setFlash(fmt.Sprintf("skipped %d queued download(s), trying the next peer", msg.n))
 	case flashExpired:
 		if msg.id == m.flashID {
@@ -401,6 +440,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case Update:
 		if msg.Row >= 0 && msg.Row < len(m.rows) {
 			m.rows[msg.Row].apply(msg)
+		}
+		if msg.Row == m.sel && m.selected() < 0 {
+			m.sel = -1 // the row left the filter
 		}
 	case Finished:
 		m.end, m.interrupted = time.Now(), msg.Interrupted || m.stopping
@@ -463,9 +505,94 @@ func (m Model) editQuery(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if q != m.query {
 		m.query, m.offset = q, 0
+		m.follow()
 	}
 	m.clamp()
 	return m, nil
+}
+
+// selected returns the selected row, or -1 when none is selected or it is
+// hidden by the filters.
+func (m Model) selected() int {
+	if m.sel < 0 || m.sel >= len(m.rows) || !m.shown(m.sel) {
+		return -1
+	}
+	return m.sel
+}
+
+// shown reports whether row i passes the filters.
+func (m Model) shown(i int) bool {
+	words := strings.Fields(strings.ToLower(m.query))
+	return m.filter.match(m.rows[i].phase) && containsAll(strings.ToLower(m.rows[i].title), words)
+}
+
+// moveCursor moves the selection by d visible rows; the first move selects
+// the top (down) or bottom (up) row on screen.
+func (m *Model) moveCursor(d int) {
+	vis := m.visible()
+	if len(vis) == 0 {
+		return
+	}
+	pos := slices.Index(vis, m.selected())
+	switch {
+	case pos < 0 && d > 0:
+		pos = m.offset
+	case pos < 0:
+		pos = m.offset + m.listHeight() - 1
+	default:
+		pos += d
+	}
+	pos = max(0, min(pos, len(vis)-1))
+	m.sel = vis[pos]
+	m.reveal(pos)
+}
+
+// page scrolls by a screen, moving the selection along if there is one.
+func (m *Model) page(d int) {
+	if m.selected() >= 0 {
+		m.moveCursor(d * m.listHeight())
+		return
+	}
+	m.offset += d * m.listHeight()
+}
+
+// jump goes to the top or the bottom of the table, with the selection if
+// there is one.
+func (m *Model) jump(end bool) {
+	vis := m.visible()
+	m.offset = 0
+	if end {
+		m.offset = len(vis)
+	}
+	if m.selected() >= 0 && len(vis) > 0 {
+		m.sel = vis[0]
+		if end {
+			m.sel = vis[len(vis)-1]
+		}
+	}
+}
+
+func (m *Model) setFilter(f Filter) {
+	m.filter, m.offset = f, 0
+	m.follow()
+}
+
+// follow keeps the selection on screen after the filters changed, or drops
+// it when its row is filtered out.
+func (m *Model) follow() {
+	if m.sel < 0 {
+		return
+	}
+	if pos := slices.Index(m.visible(), m.sel); pos >= 0 {
+		m.reveal(pos)
+	} else {
+		m.sel = -1
+	}
+}
+
+// reveal scrolls so that the visible row at pos is on screen.
+func (m *Model) reveal(pos int) {
+	m.offset = max(min(m.offset, pos), pos-m.listHeight()+1)
 }
 
 const footerLines = 4 // separator, summary, keys, status
@@ -559,6 +686,7 @@ func (m Model) keysLine(n, h int) string {
 	} else {
 		parts = append(parts, dim.Render("/ - search"))
 	}
+	parts = append(parts, dim.Render("j/k - select"))
 	parts = append(parts, dim.Render("[ - PgUp, ] - PgDown"))
 	opts := make([]string, filterCount)
 	for f := range filterCount {
@@ -592,14 +720,29 @@ func (m Model) statusLine() string {
 	default:
 		parts = append(parts, "q - stop")
 	}
-	if m.retry != nil && !m.stopping && len(m.retryable()) > 0 {
-		parts = append(parts, "r - retry failed/not found")
-	}
-	if m.skip != nil && !m.stopping && m.queuedRows() > 0 {
-		parts = append(parts, "s - skip queued peer")
-	}
-	if m.include != nil && !m.stopping && (!m.includeOn || len(m.rowsIn(Review)) > 0) {
-		parts = append(parts, "i - download uncertain")
+	if sel := m.selected(); sel >= 0 {
+		// The actions apply to the selected row only.
+		r := m.rows[sel]
+		if m.retry != nil && !m.stopping && (r.phase == Failed || r.phase == NotFound) {
+			parts = append(parts, "r - retry selected")
+		}
+		if m.skip != nil && !m.stopping && r.phase == Downloading && r.queued {
+			parts = append(parts, "s - skip queued peer")
+		}
+		if m.include != nil && !m.stopping && r.phase == Review {
+			parts = append(parts, "i - download selected")
+		}
+		parts = append(parts, "esc - unselect")
+	} else {
+		if m.retry != nil && !m.stopping && len(m.retryable()) > 0 {
+			parts = append(parts, "r - retry failed/not found")
+		}
+		if m.skip != nil && !m.stopping && m.queuedRows() > 0 {
+			parts = append(parts, "s - skip queued peer")
+		}
+		if m.include != nil && !m.stopping && (!m.includeOn || len(m.rowsIn(Review)) > 0) {
+			parts = append(parts, "i - download uncertain")
+		}
 	}
 	if m.outputDir != "" {
 		parts = append(parts, "o - open "+m.outputDir)
@@ -622,6 +765,14 @@ func (m Model) phases() []Phase {
 }
 
 func (m Model) renderRow(i, idxW, w int) string {
+	line := m.rowLine(i, idxW, w)
+	if i == m.sel {
+		return selectedRow.Render(runewidth.FillRight(ansi.Strip(line), w))
+	}
+	return line
+}
+
+func (m Model) rowLine(i, idxW, w int) string {
 	r := m.rows[i]
 	prefix := fmt.Sprintf("%*d. ", idxW, i+1)
 

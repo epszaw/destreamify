@@ -258,7 +258,10 @@ func TestSkipQueued(t *testing.T) {
 	if p.Peer != "slow" || time.Until(p.GiveUpAt) < 59*time.Minute {
 		t.Errorf("queued progress: %+v", p)
 	}
-	if n := d.SkipQueued(); n != 1 {
+	if n := d.SkipQueued("other - track"); n != 0 {
+		t.Errorf("skipped %d downloads of another track", n)
+	}
+	if n := d.SkipQueued(tracks.Track{Artist: "Artist", Title: "Song"}.Key()); n != 1 {
 		t.Errorf("skipped %d, want 1", n)
 	}
 	select {

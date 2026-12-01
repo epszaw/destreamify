@@ -53,13 +53,16 @@ func TestView(t *testing.T) {
 		t.Errorf("footer wrong:\n%s", view)
 	}
 	// Bars of different sizes end at the same column.
-	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	for range 4 { // select down to row 4, which scrolls by one
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}) // unselect, keep the scroll
 	v := strings.Split(ansi.Strip(m.View()), "\n")
 	if runewidth.StringWidth(v[0]) != runewidth.StringWidth(v[2]) {
 		t.Errorf("bars differ:\n%s\n%s", v[0], v[2])
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}}) // page down, clamped
-	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "3.") || !strings.Contains(v, "rows 3–5 of 5 · / - search · [ - PgUp, ] - PgDown") {
+	if v := ansi.Strip(m.View()); !strings.HasPrefix(v, "3.") || !strings.Contains(v, "rows 3–5 of 5 · / - search · j/k - select · [ - PgUp, ] - PgDown") {
 		t.Errorf("scroll wrong:\n%s", v)
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}}) // page up
@@ -229,7 +232,7 @@ func TestFooterAtBottom(t *testing.T) {
 func TestIncludeReview(t *testing.T) {
 	got := make(chan []int, 1)
 	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three"}, nil).
-		WithIncludeReview(false, func(rows []int) { got <- rows })
+		WithIncludeReview(false, func(rows []int, _ bool) { got <- rows })
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
 	for _, u := range []Update{
 		{Row: 0, Phase: Done}, {Row: 1, Phase: Review, Note: "uncertain match 0.70 (--include-review)"}, {Row: 2, Phase: NotFound},
@@ -265,7 +268,7 @@ func TestIncludeReview(t *testing.T) {
 	}
 
 	// --include-review: no hint
-	var on tea.Model = New([]string{"A - One"}, nil).WithIncludeReview(true, func([]int) {})
+	var on tea.Model = New([]string{"A - One"}, nil).WithIncludeReview(true, func([]int, bool) {})
 	if v := ansi.Strip(on.View()); strings.Contains(v, "i - download") {
 		t.Errorf("hint with --include-review:\n%s", v)
 	}
@@ -327,7 +330,7 @@ func TestConfirmQuit(t *testing.T) {
 
 func TestSkip(t *testing.T) {
 	calls := 0
-	var m tea.Model = New([]string{"A - One", "B - Two"}, nil).WithSkip(func() int { calls++; return 1 })
+	var m tea.Model = New([]string{"A - One", "B - Two"}, nil).WithSkip(func([]int) int { calls++; return 1 })
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 200, Height: 10})
 	m, _ = m.Update(Update{Row: 1, Phase: Downloading, Note: "requesting from x"})
 	if v := ansi.Strip(m.View()); strings.Contains(v, "s - skip") {
@@ -342,7 +345,7 @@ func TestSkip(t *testing.T) {
 		t.Fatal("s should return a command")
 	}
 	m, _ = m.Update(cmd())
-	if v := ansi.Strip(m.View()); calls != 1 || !strings.Contains(v, "skipped 1 queued download(s), trying the next peer") {
+	if v := ansi.Strip(m.View()); calls != 1 || !strings.Contains(v, "skipped 1 queued download, trying the next peer") {
 		t.Errorf("after s (calls %d):\n%s", calls, v)
 	}
 	m, _ = m.Update(skippedMsg{0})
@@ -436,5 +439,147 @@ func TestSearch(t *testing.T) {
 	// Then esc stops as before.
 	if m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); !m.(Model).stopping {
 		t.Error("esc without a search should stop")
+	}
+}
+
+func TestSelect(t *testing.T) {
+	retried, included, skipped := make(chan []int, 1), make(chan []int, 1), make(chan []int, 1)
+	var m tea.Model = New([]string{
+		"A - One", "B - Two", "C - Three", "D - Four", "E - Five", "F - Six",
+	}, nil).
+		WithRetry(func(rows []int) { retried <- rows }).
+		WithIncludeReview(false, func(rows []int, all bool) {
+			if all {
+				t.Error("i on a selected row must not include every uncertain match")
+			}
+			included <- rows
+		}).
+		WithSkip(func(rows []int) int { skipped <- rows; return len(rows) })
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 7}) // 3 rows on screen
+	for _, u := range []Update{
+		{Row: 0, Phase: Failed}, {Row: 1, Phase: Done}, {Row: 2, Phase: Review},
+		{Row: 3, Phase: Downloading, Queued: true}, {Row: 4, Phase: Failed}, {Row: 5, Phase: NotFound},
+	} {
+		m, _ = m.Update(u)
+	}
+	sel := func() int { return m.(Model).sel }
+	run := func(cmd tea.Cmd) {
+		if cmd != nil {
+			cmd()
+		}
+	}
+
+	m, _ = m.Update(key('j')) // first move selects the top row on screen
+	if sel() != 0 {
+		t.Fatalf("j: sel %d", sel())
+	}
+	v := strings.Split(ansi.Strip(m.View()), "\n")
+	if !strings.Contains(v[len(v)-1], "r - retry selected") || !strings.Contains(v[len(v)-1], "esc - unselect") {
+		t.Errorf("status line for a failed row:\n%s", v[len(v)-1])
+	}
+	// r retries only the selected row.
+	m, cmd := m.Update(key('r'))
+	run(cmd)
+	if rows := <-retried; len(rows) != 1 || rows[0] != 0 {
+		t.Errorf("r: %v", rows)
+	}
+	if m.(Model).rows[4].phase != Failed {
+		t.Error("r touched an unselected row")
+	}
+
+	// j moves down and scrolls; k moves up.
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(key('j'))
+	if sel() != 3 || m.(Model).offset != 1 {
+		t.Errorf("jjj: sel %d offset %d", sel(), m.(Model).offset)
+	}
+	// s skips only the selected row.
+	m, cmd = m.Update(key('s'))
+	run(cmd)
+	if rows := <-skipped; len(rows) != 1 || rows[0] != 3 {
+		t.Errorf("s: %v", rows)
+	}
+	m, _ = m.Update(key('k'))
+	if sel() != 2 {
+		t.Errorf("k: sel %d", sel())
+	}
+	// i downloads only the selected uncertain match.
+	m, cmd = m.Update(key('i'))
+	run(cmd)
+	if rows := <-included; len(rows) != 1 || rows[0] != 2 {
+		t.Errorf("i: %v", rows)
+	}
+	if m.(Model).includeOn {
+		t.Error("i on a selected row should not switch on --include-review")
+	}
+	// An action that does not fit the selected row says so and does nothing.
+	m, _ = m.Update(key('k')) // B - Two, done
+	if m, cmd = m.Update(key('r')); cmd == nil || !strings.Contains(m.(Model).flash, "has not failed") {
+		t.Errorf("r on a done row: flash %q", m.(Model).flash)
+	}
+	select {
+	case rows := <-retried:
+		t.Errorf("r on a done row retried %v", rows)
+	default:
+	}
+
+	// G and g go to the ends, with the selection.
+	m, _ = m.Update(key('G'))
+	if sel() != 5 || m.(Model).offset != 3 {
+		t.Errorf("G: sel %d offset %d", sel(), m.(Model).offset)
+	}
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "6. ? F - Six") {
+		t.Errorf("selected row missing:\n%s", v)
+	}
+	m, _ = m.Update(key('g'))
+	if sel() != 0 || m.(Model).offset != 0 {
+		t.Errorf("g: sel %d offset %d", sel(), m.(Model).offset)
+	}
+
+	// Navigation follows the search: only rows with an "e".
+	m, _ = m.Update(key('/'))
+	m = typeText(m, "e") // One, Three, Five
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if sel() != 0 {
+		t.Errorf("selection lost after search: %d", sel())
+	}
+	m, _ = m.Update(key('j'))
+	if sel() != 2 {
+		t.Errorf("j in search: sel %d, want 2 (C - Three)", sel())
+	}
+	m, _ = m.Update(key('G'))
+	if sel() != 4 {
+		t.Errorf("G in search: sel %d, want 4 (E - Five)", sel())
+	}
+
+	// esc: first the selection, then the search, then stop.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if sel() != -1 || m.(Model).query != "e" {
+		t.Errorf("first esc: sel %d query %q", sel(), m.(Model).query)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.(Model).query != "" || m.(Model).stopping {
+		t.Errorf("second esc: query %q stopping %v", m.(Model).query, m.(Model).stopping)
+	}
+	// Without a selection, r retries every failed row again.
+	m, cmd = m.Update(key('r'))
+	run(cmd)
+	if rows := <-retried; len(rows) != 2 || rows[0] != 4 || rows[1] != 5 {
+		t.Errorf("r without selection: %v", rows)
+	}
+
+	// A selected row that leaves the status filter is unselected.
+	m, _ = m.Update(Update{Row: 0, Phase: Failed})
+	m, _ = m.Update(key('F'))
+	m, _ = m.Update(key('F'))
+	m, _ = m.Update(key('F')) // failed
+	m, _ = m.Update(key('j'))
+	if sel() != 0 {
+		t.Fatalf("select in failed: %d", sel())
+	}
+	m, _ = m.Update(Update{Row: 0, Phase: Searching})
+	if sel() != -1 {
+		t.Errorf("row left the filter, still selected: %d", sel())
 	}
 }

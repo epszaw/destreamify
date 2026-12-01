@@ -288,13 +288,17 @@ func TestIncludeReview(t *testing.T) {
 		t.Fatalf("first pass: %+v", u)
 	}
 	searches := counts().searches
-	r.includeReview(ctx, []int{0})
+	r.includeReview(ctx, []int{0}, false) // i on the selected row
 	if u := finished(); u.Phase != tui.Done {
 		t.Fatalf("after i: %+v", u)
 	}
 	if counts().searches != searches || counts().enqueued != 1 {
 		t.Errorf("want a download without a search: %+v", counts())
 	}
+	if r.withReview.Load() {
+		t.Error("only the selected row should be downloaded, not later uncertain matches")
+	}
+	r.includeReview(ctx, nil, true) // i without a selection
 	if !r.withReview.Load() {
 		t.Error("later searches should download uncertain matches")
 	}

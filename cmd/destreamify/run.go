@@ -271,9 +271,13 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 			WithOutputDir(o.output).
 			WithLogFile(o.logsFile, tildePath(o.logsFile)).
 			WithRetry(func(rows []int) { r.retry(ctx, rows) }).
-			WithIncludeReview(o.includeReview, func(rows []int) { r.includeReview(ctx, rows) }).
-			WithSkip(func() int {
-				n := r.dl.SkipQueued()
+			WithIncludeReview(o.includeReview, func(rows []int, all bool) { r.includeReview(ctx, rows, all) }).
+			WithSkip(func(rows []int) int {
+				keys := make([]string, len(rows))
+				for k, i := range rows {
+					keys[k] = r.items[i].key
+				}
+				n := r.dl.SkipQueued(keys...)
 				r.log.Printf("skip: %d queued download(s) moved to the next peer", n)
 				return n
 			})
@@ -445,11 +449,16 @@ func (r *runner) retry(ctx context.Context, rows []int) {
 }
 
 // includeReview downloads the given rows (uncertain matches) from their stored
-// candidates, and makes later searches in this run download uncertain matches
-// too, as with --include-review.
-func (r *runner) includeReview(ctx context.Context, rows []int) {
-	r.withReview.Store(true)
-	r.log.Printf("including uncertain matches (%d now)", len(rows))
+// candidates. With all, later searches in this run download uncertain matches
+// too, as with --include-review; without it only these rows are (the selected
+// row in the TUI).
+func (r *runner) includeReview(ctx context.Context, rows []int, all bool) {
+	if all {
+		r.withReview.Store(true)
+		r.log.Printf("including uncertain matches (%d now)", len(rows))
+	} else {
+		r.log.Printf("downloading %d selected uncertain match(es)", len(rows))
+	}
 	var jobs []dlJob
 	r.store.View(func(f *results.File) {
 		for _, i := range rows {
