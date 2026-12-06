@@ -19,7 +19,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 // Phase is the state of one track.
@@ -34,13 +33,13 @@ const (
 	Failed                   // every candidate failed, or an error
 	NotFound                 // no match
 	Review                   // only an uncertain match: downloaded with --include-review
-	Paused                   // paused with enter: nothing runs until enter resumes it
+	Paused                   // paused with P: nothing runs until enter resumes it
 )
 
 func (p Phase) terminal() bool { return p == Done || p == Failed || p == NotFound || p == Review }
 func (p Phase) busy() bool     { return p == Searching || p == Downloading }
 
-// pausable reports whether enter can pause a track in this phase.
+// pausable reports whether P can pause a track in this phase.
 func (p Phase) pausable() bool { return !p.terminal() && p != Paused }
 
 // Update changes the state of one row. Send it to the program (or Plain).
@@ -135,7 +134,7 @@ type Model struct {
 	editing       bool                 // typing the query: keys go to it
 	help          bool                 // the key help window is open
 	marked        []bool               // rows marked with space; actions apply to them
-	pause         func(rows []int)     // pauses the rows; enter on running rows
+	pause         func(rows []int)     // pauses the rows; enables the P key
 	resume        func(rows []int)     // resumes paused rows; enter on paused rows
 }
 
@@ -207,8 +206,8 @@ func (m *Model) requeue(rows []int, note string) {
 	m.flash = ""
 }
 
-// WithPause makes enter pause and resume: pause stops the work on the rows,
-// which show as paused, and resume queues them again. Both are called from a
+// WithPause enables P and makes enter resume: pause stops the work on the
+// rows, which show as paused, and resume queues them again. Both are called from a
 // goroutine, so they may block.
 func (m Model) WithPause(pause, resume func(rows []int)) Model {
 	m.pause, m.resume = pause, resume
@@ -291,12 +290,11 @@ const (
 	doInclude        // uncertain match: download it
 	doResume         // paused: queue it again
 	doSkip           // waiting in a peer's queue: try the next peer
-	doPause          // waiting, searching or downloading: pause it
 )
 
-// actionFor returns what enter does for r. Resuming, leaving a peer's queue
-// and pausing are only done for the chosen rows (scoped): on all rows enter
-// only retries and downloads uncertain matches.
+// actionFor returns what enter does for r. Resuming and leaving a peer's
+// queue are only done for the chosen rows (scoped): on all rows enter only
+// retries and downloads uncertain matches. P pauses.
 func (m Model) actionFor(r row, scoped bool) action {
 	if m.stopping {
 		return noAction
@@ -310,10 +308,34 @@ func (m Model) actionFor(r row, scoped bool) action {
 		return doResume
 	case scoped && skippable(r) && m.skip != nil && m.end.IsZero():
 		return doSkip
-	case scoped && pausable(r) && m.pause != nil && m.end.IsZero():
-		return doPause
 	}
 	return noAction
+}
+
+// pauseRows pauses the chosen rows that wait or run, else all of them (P).
+func (m Model) pauseRows() (tea.Model, tea.Cmd) {
+	if m.pause == nil || m.stopping || !m.end.IsZero() {
+		return m, nil
+	}
+	rows, scoped := m.targets(pausable)
+	if len(rows) == 0 {
+		if scoped {
+			return m, m.setFlash("P: no selected track is waiting or running")
+		}
+		return m, nil
+	}
+	for _, i := range rows {
+		if m.rows[i].phase.busy() {
+			m.rows[i].note = "pausing…"
+		}
+	}
+	pause := m.pause
+	return m, func() tea.Msg { pause(rows); return nil }
+}
+
+func (m Model) canPause() bool {
+	rows, _ := m.targets(pausable)
+	return m.pause != nil && !m.stopping && m.end.IsZero() && len(rows) > 0
 }
 
 // enterRows groups the rows enter applies to by action.
@@ -330,7 +352,7 @@ func (m Model) enterRows() (by map[action][]int, scoped bool) {
 
 // enter does the next step for each target row: retries failed and not found
 // tracks, downloads uncertain matches, resumes paused tracks, moves downloads
-// queued at a peer on to the next peer and pauses the others that run.
+// queued at a peer on to the next peer.
 func (m Model) enter() (tea.Model, tea.Cmd) {
 	by, scoped := m.enterRows()
 	if len(by) == 0 {
@@ -358,15 +380,6 @@ func (m Model) enter() (tea.Model, tea.Cmd) {
 	if rows := by[doSkip]; len(rows) > 0 {
 		skip := m.skip
 		cmds = append(cmds, func() tea.Msg { return skippedMsg{skip(rows)} })
-	}
-	if rows := by[doPause]; len(rows) > 0 {
-		for _, i := range rows {
-			if m.rows[i].phase.busy() {
-				m.rows[i].note = "pausing…"
-			}
-		}
-		pause := m.pause
-		cmds = append(cmds, func() tea.Msg { pause(rows); return nil })
 	}
 	return m, tea.Batch(cmds...)
 }
@@ -460,6 +473,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.moveCursor(-1)
 		case "down", "j":
 			m.moveCursor(1)
+		case "shift+up", "K":
+			m.extendMarks(-1)
+		case "shift+down", "J":
+			m.extendMarks(1)
 		case "[", "ctrl+u", "pgup":
 			m.page(-1)
 		case "]", "ctrl+d", "pgdown":
@@ -474,6 +491,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setFilter((m.filter + filterCount - 1) % filterCount)
 		case " ":
 			m.toggleMark()
+		case "P":
+			return m.pauseRows()
 		case "A":
 			m.markAll()
 		case "enter":
@@ -646,6 +665,23 @@ func (m *Model) toggleMark() {
 	m.marked = marked
 }
 
+// extendMarks marks the selected row, moves the selection by d and marks the
+// new row too, like shift+arrows in a file manager.
+func (m *Model) extendMarks(d int) {
+	marked := make([]bool, len(m.rows)) // a copy: earlier models keep theirs
+	copy(marked, m.marked)
+	if sel := m.selected(); sel >= 0 {
+		marked[sel] = true
+		m.moveCursor(d)
+	} else {
+		m.moveCursor(1) // the first move selects the top row on screen
+	}
+	if sel := m.selected(); sel >= 0 {
+		marked[sel] = true
+	}
+	m.marked = marked
+}
+
 // markAll marks every shown row, or unmarks them when all are marked already.
 func (m *Model) markAll() {
 	vis := m.visible()
@@ -775,17 +811,17 @@ func (m Model) View() string {
 	if !m.end.IsZero() {
 		elapsed = m.end.Sub(m.start)
 	}
-	b.WriteString(runewidth.Truncate(Summary(m.phases(), elapsed), w, "…"))
+	b.WriteString(ansi.Truncate(Summary(m.phases(), elapsed), w, "…"))
 	b.WriteByte('\n')
 	if m.editing {
 		prompt := "/" + m.query
-		if over := runewidth.StringWidth(prompt) + 1 - w/2; over > 0 {
-			prompt = "…" + runewidth.TruncateLeft(prompt, over+1, "") // keep the end in sight
+		if over := textWidth(prompt) + 1 - w/2; over > 0 {
+			prompt = "…" + truncateLeft(prompt, over+1) // keep the end in sight
 		}
 		b.WriteString(active.Render(prompt+"█") +
-			ansi.Truncate(dim.Render(" type to search · enter - keep · esc - clear"), w-runewidth.StringWidth(prompt)-1, "…"))
+			ansi.Truncate(dim.Render(" type to search · enter - keep · esc - clear"), w-textWidth(prompt)-1, "…"))
 	} else if m.confirmQuit {
-		b.WriteString(yellow.Bold(true).Render(runewidth.Truncate(m.confirmLine(), w, "…")))
+		b.WriteString(yellow.Bold(true).Render(ansi.Truncate(m.confirmLine(), w, "…")))
 	} else {
 		b.WriteString(ansi.Truncate(m.statusLine(len(vis), h), w, "…"))
 	}
@@ -874,6 +910,7 @@ func (m Model) helpGroups() []helpGroup {
 	nav := helpGroup{"Move", []helpKey{
 		{"↑/↓ j/k", "select a track", len(m.visible()) > 0},
 		{"space", "mark / unmark the track, to act on several", len(m.visible()) > 0},
+		{"⇧↑/↓ J/K", "mark tracks while moving up / down", len(m.visible()) > 0},
 		{"A", "mark all shown tracks (again: unmark them)", len(m.visible()) > 0},
 		{"g/G", "first / last track", len(m.visible()) > 0},
 		{"[/] ^u/^d", "page up / down (also PgUp/PgDn)", true},
@@ -904,7 +941,6 @@ func (m Model) helpGroups() []helpGroup {
 		{doInclude, m.include != nil, "uncertain match → download"},
 		{doResume, m.resume != nil && sel, "paused → resume"},
 		{doSkip, m.skip != nil && sel, "queued at a peer → try other peers"},
-		{doPause, m.pause != nil && sel, "waiting / running → pause"},
 	}
 	var lines []helpKey
 	for _, st := range steps {
@@ -919,6 +955,13 @@ func (m Model) helpGroups() []helpGroup {
 		}
 		act.keys = append(act.keys, helpKey{"enter", d, len(by) > 0})
 		act.keys = append(act.keys, lines...)
+	}
+	if m.pause != nil {
+		d := "pause all waiting and running tracks"
+		if sel {
+			d = "pause the chosen tracks"
+		}
+		act.keys = append(act.keys, helpKey{"P", d, m.canPause()})
 	}
 	other := helpGroup{title: "Other"}
 	if m.outputDir != "" {
@@ -948,14 +991,14 @@ func (m Model) helpView(w int) string {
 	keyW := 0
 	for _, g := range groups {
 		for _, k := range g.keys {
-			keyW = max(keyW, runewidth.StringWidth(k.keys))
+			keyW = max(keyW, ansi.StringWidth(k.keys))
 		}
 	}
 	lines := []string{active.Render("Keys")}
 	for _, g := range groups {
 		lines = append(lines, "", active.Render(g.title))
 		for _, k := range g.keys {
-			line := runewidth.FillRight(k.keys, keyW) + "  " + k.desc
+			line := fillRight(k.keys, keyW) + "  " + k.desc
 			if !k.on {
 				line = dim.Render(line)
 			}
@@ -986,9 +1029,9 @@ func (m Model) renderRow(i, idxW, w int) string {
 	line := m.rowLine(i, idxW, w)
 	switch {
 	case i == m.sel:
-		return selectedRow.Render(runewidth.FillRight(ansi.Strip(line), w))
+		return selectedRow.Render(fillRight(ansi.Strip(line), w))
 	case i < len(m.marked) && m.marked[i]:
-		return markedRow.Render(runewidth.FillRight(ansi.Strip(line), w))
+		return markedRow.Render(fillRight(ansi.Strip(line), w))
 	}
 	return line
 }
@@ -1020,8 +1063,8 @@ func (m Model) rowLine(i, idxW, w int) string {
 	if right < 12 {
 		right = 0
 	}
-	titleW := max(w-runewidth.StringWidth(prefix)-2-1-right, 8)
-	title := runewidth.FillRight(runewidth.Truncate(r.title, titleW, "…"), titleW)
+	titleW := max(w-ansi.StringWidth(prefix)-2-1-right, 8)
+	title := fillRight(truncate(r.title, titleW, "…"), titleW)
 	if r.phase == Waiting {
 		title = dim.Render(title)
 	}
@@ -1035,15 +1078,15 @@ func (m Model) rowLine(i, idxW, w int) string {
 		pct := float64(r.done) / float64(r.size)
 		// Fixed-width text so every bar has the same length.
 		info := fmt.Sprintf(" %3d%% %5s/%-5s", int(pct*100), human(r.done), human(r.size))
-		bw := right - runewidth.StringWidth(info)
+		bw := right - ansi.StringWidth(info)
 		if bw >= 6 {
 			m.bar.Width = bw
 			tail = m.bar.ViewAs(pct) + dim.Render(info)
 		} else {
-			tail = dim.Render(runewidth.Truncate(info, right, "…"))
+			tail = dim.Render(ansi.Truncate(info, right, "…"))
 		}
 	} else if r.note != "" {
-		note := runewidth.Truncate(r.note, right, "…")
+		note := truncate(r.note, right, "…")
 		if r.phase == Failed {
 			tail = red.Faint(true).Render(note)
 		} else {

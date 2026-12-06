@@ -11,7 +11,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 func TestView(t *testing.T) {
@@ -34,7 +33,7 @@ func TestView(t *testing.T) {
 		t.Fatalf("got %d lines", len(lines))
 	}
 	for _, l := range lines {
-		if w := runewidth.StringWidth(ansi.Strip(l)); w > 69 {
+		if w := ansi.StringWidth(ansi.Strip(l)); w > 69 {
 			t.Errorf("line too wide (%d): %q", w, ansi.Strip(l))
 		}
 	}
@@ -44,7 +43,7 @@ func TestView(t *testing.T) {
 		if i < 0 {
 			t.Fatalf("%q not in %q", sub, line)
 		}
-		return runewidth.StringWidth(line[:i])
+		return ansi.StringWidth(line[:i])
 	}
 	plain := strings.Split(ansi.Strip(view), "\n")
 	if a, b, c := col(plain[0], "flac"), col(plain[1], "█"), col(plain[2], "all candidates"); a != b || b != c {
@@ -59,7 +58,7 @@ func TestView(t *testing.T) {
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}) // unselect, keep the scroll
 	v := strings.Split(ansi.Strip(m.View()), "\n")
-	if runewidth.StringWidth(v[0]) != runewidth.StringWidth(v[2]) {
+	if ansi.StringWidth(v[0]) != ansi.StringWidth(v[2]) {
 		t.Errorf("bars differ:\n%s\n%s", v[0], v[2])
 	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}}) // page down, clamped
@@ -650,7 +649,7 @@ func TestHelp(t *testing.T) {
 		t.Errorf("got %d lines, want the screen height", len(lines))
 	}
 	for _, l := range lines {
-		if w := runewidth.StringWidth(l); w > 59 {
+		if w := ansi.StringWidth(l); w > 59 {
 			t.Errorf("line too wide (%d): %q", w, l)
 		}
 	}
@@ -746,25 +745,31 @@ func TestPauseKeys(t *testing.T) {
 	for _, u := range []Update{{Row: 0, Phase: Downloading}, {Row: 1, Phase: Done}, {Row: 2, Phase: Waiting}, {Row: 3, Phase: Searching}} {
 		m, _ = m.Update(u)
 	}
-	// Without a selection enter pauses nothing.
+	// enter does not pause.
 	if _, cmd := m.Update(enterKey); cmd != nil {
-		t.Error("enter without a selection should not pause")
+		t.Error("enter should not pause")
 	}
-	if _, cmd := m.Update(key('P')); cmd != nil {
-		t.Error("P is no longer a key")
+	if h := hint(m, "P"); h != "pause all waiting and running tracks" {
+		t.Errorf("P hint: %q", h)
 	}
-	// A marks every shown row; enter pauses the running and waiting ones.
-	m, _ = m.Update(key('A'))
-	if got := m.(Model).markedRows(); len(got) != 4 {
-		t.Fatalf("A marked %v", got)
+	// With a selection P pauses only the chosen rows.
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(key('j')) // B, done
+	if m, cmd := m.Update(key('P')); cmd == nil || !strings.Contains(m.(Model).flash, "no selected track is waiting or running") {
+		t.Errorf("P on a done row: %q", m.(Model).flash)
 	}
-	if h := hint(m, "  waiting / running → pause"); h == "" || strings.HasPrefix(h, "off: ") {
-		t.Errorf("pause hint: %q", h)
+	m, _ = m.Update(key('j')) // C, waiting
+	m, cmd := m.Update(key('P'))
+	runCmd(cmd)
+	if rows := <-paused; len(rows) != 1 || rows[0] != 2 {
+		t.Errorf("P on the selected row: %v", rows)
 	}
-	m, cmd := m.Update(enterKey)
+	// Without a selection P pauses every waiting or running row.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m, cmd = m.Update(key('P'))
 	runCmd(cmd)
 	if rows := <-paused; len(rows) != 3 || rows[0] != 0 || rows[1] != 2 || rows[2] != 3 {
-		t.Errorf("enter: %v", rows)
+		t.Errorf("P: %v", rows)
 	}
 	if m.(Model).rows[0].note != "pausing…" {
 		t.Errorf("running row note %q", m.(Model).rows[0].note)
@@ -843,5 +848,42 @@ func TestPageKeys(t *testing.T) {
 		if got := m.(Model).offset; got != before-5 {
 			t.Errorf("%s: offset %d, want %d", k, got, before-5)
 		}
+	}
+}
+
+func TestEmojiTitleWidth(t *testing.T) {
+	var m tea.Model = New([]string{"A - ❤️", "B - ❤️❤️❤️ Sad 😟", "🇪🇸 - Canciones 🇪🇸🇪🇸🇪🇸🇪🇸🇪🇸🇪🇸🇪🇸🇪🇸🇪🇸"}, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 40, Height: 10})
+	m, _ = m.Update(Update{Row: 1, Phase: Done, Note: "mp3 320 ❤️"})
+	m, _ = m.Update(key('j'))
+	for _, l := range strings.Split(ansi.Strip(m.View()), "\n") {
+		if got := textWidth(l); got >= 40 {
+			t.Errorf("line is up to %d cells: %q", got, l)
+		}
+	}
+}
+
+func TestExtendMarks(t *testing.T) {
+	var m tea.Model = New([]string{"A - One", "B - Two", "C - Three", "D - Four", "E - Five"}, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 12})
+	before := m
+	m, _ = m.Update(key('J')) // no selection: selects and marks the top row
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftDown})
+	m, _ = m.Update(key('J'))
+	if got := m.(Model).markedRows(); len(got) != 3 || got[2] != 2 || m.(Model).sel != 2 {
+		t.Fatalf("J, shift+down, J: marked %v sel %d", got, m.(Model).sel)
+	}
+	if len(before.(Model).markedRows()) != 0 {
+		t.Error("J changed an earlier model")
+	}
+	// Plain moves keep the marks; shift+up adds to them.
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(key('j')) // E
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftUp})
+	if got := m.(Model).markedRows(); len(got) != 5 || m.(Model).sel != 3 {
+		t.Errorf("shift+up: marked %v sel %d", got, m.(Model).sel)
+	}
+	if h := hint(m, "⇧↑/↓ J/K"); h != "mark tracks while moving up / down" {
+		t.Errorf("hint: %q", h)
 	}
 }

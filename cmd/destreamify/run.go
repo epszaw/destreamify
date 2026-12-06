@@ -565,7 +565,7 @@ func (r *runner) finish(ctx, jctx context.Context, j dlJob, next bool) bool {
 	u, send := tui.Update{}, stopped
 	switch {
 	case !stopped:
-		delete(r.paused, j.row) // the pause came too late: the job got done
+		delete(r.paused, j.row) // P came too late: the job got done
 		if !next {
 			delete(r.live, j.row)
 		}
@@ -606,7 +606,7 @@ func (r *runner) requeueLocked(j dlJob) (tui.Update, bool) {
 	return tui.Update{Row: j.row, Phase: tui.Found, Note: note}, true
 }
 
-// pause stops the work on rows (enter on a running row in the table): queued rows are parked when
+// pause stops the work on rows (P in the table): queued rows are parked when
 // a worker takes them, running searches and downloads are cancelled, and so
 // is the transfer in slskd. Rows that are not queued or running are skipped.
 func (r *runner) pause(rows []int) {

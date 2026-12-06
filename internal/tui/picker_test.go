@@ -21,7 +21,7 @@ func TestPicker(t *testing.T) {
 		!strings.Contains(lines[3], "  4 tracks") {
 		t.Errorf("rows:\n%s", v)
 	}
-	if !strings.Contains(v, "Selected: 3/3 playlists, 128 tracks") || !strings.Contains(v, "↑/↓, j/k - move · space - select · enter - start · q - quit") {
+	if !strings.Contains(v, "Selected: 3/3 playlists, 128 tracks") || !strings.Contains(v, "↑/↓ - move · ⇧↑/↓ - extend · space - pick · A - all · enter - start · q - quit") {
 		t.Errorf("footer:\n%s", v)
 	}
 
@@ -85,5 +85,63 @@ func TestPickerScroll(t *testing.T) {
 	}
 	if n := len(strings.Split(v, "\n")); n != 10 {
 		t.Errorf("got %d lines", n)
+	}
+}
+
+// TestPickerEmojiWidth: lines with emoji fit the screen however the terminal
+// measures them ("❤️" one or two cells, a flag two or four). A line one cell
+// too wide wrapped and left stale lines on screen.
+func TestPickerEmojiWidth(t *testing.T) {
+	names := []string{"❤️", "Sad 😟", "🇪🇸 Canciones Españolas", "🇪🇸🇫🇷🇩🇪🇮🇹 Europe", "👨‍👩‍👧 Family", "☕ Calm", "🏭 Factorio OST", "Мои треки Shazam"}
+	items := make([]Playlist, len(names))
+	for i, n := range names {
+		items[i] = Playlist{Name: n, Tracks: 120}
+	}
+	for _, w := range []int{30, 60, 80} {
+		var m tea.Model = NewPicker(items)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: w, Height: 20})
+		for _, l := range strings.Split(ansi.Strip(m.View()), "\n") {
+			if got := textWidth(l); got >= w {
+				t.Errorf("width %d: line is up to %d cells: %q", w, got, l)
+			}
+		}
+	}
+}
+
+func TestPickerAll(t *testing.T) {
+	var m tea.Model = NewPicker([]Playlist{{"A", 1}, {"B", 2}, {"C", 3}})
+	sel := func() []bool { s, _ := m.(Picker).Selected(); return s }
+	count := func() int { return m.(Picker).count() }
+	m, _ = m.Update(key('A')) // all selected at first: clear all
+	if count() != 0 {
+		t.Fatalf("A with all selected: %v", sel())
+	}
+	m, _ = m.Update(key('A'))
+	if count() != 3 {
+		t.Fatalf("A with none selected: %v", sel())
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}) // unselect A
+	before := m
+	m, _ = m.Update(key('A')) // one unselected: select all
+	if count() != 3 {
+		t.Errorf("A with one unselected: %v", sel())
+	}
+	if before.(Picker).count() != 2 {
+		t.Error("A changed an earlier model")
+	}
+}
+
+func TestPickerExtend(t *testing.T) {
+	var m tea.Model = NewPicker([]Playlist{{"A", 1}, {"B", 2}, {"C", 3}, {"D", 4}})
+	m, _ = m.Update(key('A')) // clear all
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftDown})
+	m, _ = m.Update(key('J'))
+	if s, _ := m.(Picker).Selected(); !s[0] || !s[1] || !s[2] || s[3] || m.(Picker).cursor != 2 {
+		t.Errorf("shift+down, J: selected %v cursor %d", s, m.(Picker).cursor)
+	}
+	m, _ = m.Update(key('j'))
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftUp}) // D and C, C already selected
+	if s, _ := m.(Picker).Selected(); !s[3] || m.(Picker).count() != 4 || m.(Picker).cursor != 2 {
+		t.Errorf("shift+up: selected %v cursor %d", s, m.(Picker).cursor)
 	}
 }

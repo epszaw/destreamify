@@ -57,9 +57,10 @@ q - stop · ? - help
 
 - `/` searches titles as you type: `enter` keeps the result, `esc` clears it.
 - `tab`/`shift+tab` switch the filter: `all`, `active` (waiting, searching or downloading), `done`, `review` (failed, not found, uncertain or paused).
-- `↑`/`↓` or `j`/`k` select a row (`g`/`G` jump to the top/bottom, `[`/`]` or `ctrl+u`/`ctrl+d` page), `space` marks it (marked rows are grey), `A` marks all shown rows; `esc` drops the marks and the selection.
-- `enter` does what each chosen track needs (the marked ones plus the one under the cursor): retries a failed or not found track, downloads an uncertain match, resumes a paused track, stops waiting in a peer's queue and tries another peer, pauses a waiting or running track (the transfer in slskd is cancelled too). Paused tracks show `‖`.
-- With nothing marked or selected, `enter` retries failed and not found tracks and downloads uncertain matches. Pausing, resuming and leaving queues only apply to chosen tracks.
+- `↑`/`↓` or `j`/`k` select a row (`g`/`G` jump to the top/bottom, `[`/`]` or `ctrl+u`/`ctrl+d` page), `space` marks it (marked rows are grey), `shift+↑`/`shift+↓` or `J`/`K` mark while moving, `A` marks all shown rows; `esc` drops the marks and the selection.
+- `enter` does what each chosen track needs (the marked ones plus the one under the cursor): retries a failed or not found track, downloads an uncertain match, resumes a paused track, stops waiting in a peer's queue and tries another peer.
+- `P` pauses the chosen tracks, or all waiting and running ones when none is chosen (the transfer in slskd is cancelled too). Paused tracks show `‖`; `enter` resumes them.
+- With nothing marked or selected, `enter` retries failed and not found tracks and downloads uncertain matches. Resuming and leaving queues only apply to chosen tracks.
 
 Runs are resumable: the next run skips what is already downloaded.
 

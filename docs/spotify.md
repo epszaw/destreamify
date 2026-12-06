@@ -42,10 +42,10 @@ Choose playlists to download
 
 ─────────────────────────────────────────────────────────────────────
 Selected: 2/3 playlists, 124 tracks
-↑/↓, j/k - move · space - select · enter - start · q - quit
+↑/↓ - move · ⇧↑/↓ - extend · space - pick · A - all · enter - start · q - quit
 ```
 
-Everything is selected at first. `space` toggles a playlist, `enter` starts, and `q` quits without downloading. The list is skipped when there is only one playlist, or when the output is not a terminal (then everything is downloaded).
+Everything is selected at first. `↑`/`↓` or `j`/`k` move, `shift+↑`/`shift+↓` or `J`/`K` select while moving, `space` toggles a playlist, `A` selects all (or clears all when all are selected), `enter` starts, and `q` quits without downloading. The list is skipped when there is only one playlist, or when the output is not a terminal (then everything is downloaded).
 
 `--spotify` can be combined with `--csv` in one run.
 

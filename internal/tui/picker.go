@@ -6,7 +6,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 // Playlist is one entry of the playlist picker.
@@ -59,6 +58,10 @@ func (p Picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			p.cursor--
 		case "down", "j":
 			p.cursor++
+		case "shift+up", "K":
+			p.extend(-1)
+		case "shift+down", "J":
+			p.extend(1)
 		case "home", "g":
 			p.cursor = 0
 		case "end", "G":
@@ -69,8 +72,18 @@ func (p Picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			p.cursor += p.listHeight()
 		case " ":
 			if len(p.items) > 0 {
-				p.selected[p.cursor] = !p.selected[p.cursor]
+				sel := append([]bool(nil), p.selected...)
+				sel[p.cursor] = !sel[p.cursor]
+				p.selected = sel
 			}
+		case "A":
+			// Select all, or clear all when all are selected already.
+			all := p.count() < len(p.items)
+			sel := make([]bool, len(p.items)) // a copy: earlier models keep theirs
+			for i := range sel {
+				sel[i] = all
+			}
+			p.selected = sel
 		case "enter":
 			if p.count() == 0 {
 				p.flash = "select at least one playlist"
@@ -87,6 +100,19 @@ func (p Picker) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	p.offset = max(0, min(p.offset, p.cursor), p.cursor-h+1)
 	p.offset = min(p.offset, max(0, len(p.items)-h))
 	return p, nil
+}
+
+// extend selects the playlist under the cursor, moves by d and selects the
+// next one too, like shift+arrows in a file manager.
+func (p *Picker) extend(d int) {
+	if len(p.items) == 0 {
+		return
+	}
+	sel := append([]bool(nil), p.selected...) // a copy: earlier models keep theirs
+	sel[p.cursor] = true
+	p.cursor = max(0, min(p.cursor+d, len(p.items)-1))
+	sel[p.cursor] = true
+	p.selected = sel
 }
 
 // count returns how many playlists are selected.
@@ -119,8 +145,8 @@ func (p Picker) View() string {
 			box = green.Render("[x]")
 		}
 		tracks := fmt.Sprintf("%*d tracks", countW, it.Tracks)
-		nameW := max(w-2-3-1-2-runewidth.StringWidth(tracks), 8)
-		name := runewidth.FillRight(runewidth.Truncate(it.Name, nameW, "…"), nameW)
+		nameW := max(w-2-3-1-2-ansi.StringWidth(tracks), 8)
+		name := fillRight(truncate(it.Name, nameW, "…"), nameW)
 		if i == p.cursor {
 			cursor = cyan.Render("> ")
 			name = active.Render(name)
@@ -144,11 +170,11 @@ func (p Picker) View() string {
 		summary += dim.Render(fmt.Sprintf(" · rows %d–%d of %d", p.offset+1, p.offset+shown, len(p.items)))
 	}
 	b.WriteString(ansi.Truncate(summary, w, "…") + "\n")
-	keys := "↑/↓, j/k - move · space - select · enter - start · q - quit"
+	keys := "↑/↓ - move · ⇧↑/↓ - extend · space - pick · A - all · enter - start · q - quit"
 	if p.flash != "" {
-		b.WriteString(yellow.Bold(true).Render(runewidth.Truncate(p.flash+" · "+keys, w, "…")))
+		b.WriteString(yellow.Bold(true).Render(ansi.Truncate(p.flash+" · "+keys, w, "…")))
 	} else {
-		b.WriteString(dim.Render(runewidth.Truncate(keys, w, "…")))
+		b.WriteString(dim.Render(ansi.Truncate(keys, w, "…")))
 	}
 	return b.String()
 }
