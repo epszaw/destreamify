@@ -64,6 +64,8 @@ q - stop · ? - help
 
 Runs are resumable: the next run skips what is already downloaded.
 
+**Whole albums:** with `--album-threshold N`, when at least N of the tracks to search come from one album (same artist and album name), destreamify searches for the album once and downloads the whole folder from one peer: your tracks, the rest of the album, the cover and rip logs. The files keep the peer's names and go into `<output>/<Artist>/<Album>/`. Tracks the folder lacks are searched one by one. One search per album instead of one per track also saves time under the search limit. If the run stops before the extra files arrive, they stay in the slskd downloads folder.
+
 All flags (output folder, formats, quality, timeouts, `--force`, `--include-review`…): `./destreamify --help`.
 
 ## Limitations

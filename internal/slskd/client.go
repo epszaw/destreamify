@@ -293,13 +293,22 @@ type enqueueResponse struct {
 
 // Enqueue asks slskd to download a file from a peer.
 func (c *Client) Enqueue(ctx context.Context, username string, f EnqueueFile) error {
+	return c.EnqueueFiles(ctx, username, []EnqueueFile{f})
+}
+
+// EnqueueFiles asks slskd to download several files from a peer in one
+// request, so they queue at the peer together.
+func (c *Client) EnqueueFiles(ctx context.Context, username string, files []EnqueueFile) error {
+	if len(files) == 0 {
+		return nil
+	}
 	c.enqueueMu.Lock()
 	defer c.enqueueMu.Unlock()
 
 	path := "/transfers/downloads/" + url.PathEscape(username)
 	for attempt := 0; ; attempt++ {
 		var resp enqueueResponse
-		err := c.do(ctx, http.MethodPost, path, []EnqueueFile{f}, &resp)
+		err := c.do(ctx, http.MethodPost, path, files, &resp)
 		if statusIs(err, http.StatusTooManyRequests) && attempt < 10 {
 			select {
 			case <-ctx.Done():
@@ -312,7 +321,11 @@ func (c *Client) Enqueue(ctx context.Context, username string, f EnqueueFile) er
 			return err
 		}
 		if len(resp.Failed) > 0 && len(resp.Enqueued) == 0 {
-			return fmt.Errorf("slskd refused to enqueue %q from %s: %s", f.Filename, username, string(resp.Failed[0]))
+			what := fmt.Sprintf("%q", files[0].Filename)
+			if len(files) > 1 {
+				what = fmt.Sprintf("%d files", len(files))
+			}
+			return fmt.Errorf("slskd refused to enqueue %s from %s: %s", what, username, string(resp.Failed[0]))
 		}
 		return nil
 	}

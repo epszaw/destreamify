@@ -105,6 +105,9 @@ func Rank(cands []results.Candidate, formats Formats, auto float64) {
 		if aa != ba {
 			return aa
 		}
+		if aa && a.AlbumFile != b.AlbumFile {
+			return a.AlbumFile // the copy from the album folder being downloaded
+		}
 		if !aa && a.Score != b.Score {
 			return a.Score > b.Score
 		}

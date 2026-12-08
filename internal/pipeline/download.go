@@ -100,14 +100,16 @@ func (d *Downloader) logf(format string, args ...any) {
 	}
 }
 
-// tryAcquire reserves a transfer slot for a peer unless it is busy or cooling down.
-func (d *Downloader) tryAcquire(user string) bool {
+// tryAcquire reserves a transfer slot for a peer unless it is busy or cooling
+// down. A file of an album folder is already queued at the peer with the rest
+// of the folder, so watching it does not count against --per-peer.
+func (d *Downloader) tryAcquire(user string, albumFile bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.active == nil {
 		d.active, d.cooldown = map[string]int{}, map[string]time.Time{}
 	}
-	if time.Now().Before(d.cooldown[user]) || d.active[user] >= max(d.Config.PerPeer, 1) {
+	if time.Now().Before(d.cooldown[user]) || (!albumFile && d.active[user] >= max(d.Config.PerPeer, 1)) {
 		return false
 	}
 	d.active[user]++
@@ -181,7 +183,7 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 				continue
 			}
 			remaining++
-			if d.tryAcquire(cands[i].Username) {
+			if d.tryAcquire(cands[i].Username, cands[i].AlbumFile) {
 				idx = i
 				break
 			}
@@ -222,7 +224,7 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 		}
 		if err == nil {
 			rep(StageImporting, 0, c.Size, time.Time{})
-			dest, err := d.importFile(t, local, c.Ext)
+			dest, err := d.importFile(t, local, c)
 			if err != nil {
 				return "", cands, err
 			}
@@ -444,10 +446,19 @@ func (d *Downloader) locate(c *results.Candidate) (string, error) {
 }
 
 // importFile moves a finished download to <output>/<Artist>/<Album>/<Artist> - <Title>.<ext>,
-// or to <output>/<Artist> - <Title>.<ext> in flat mode.
-func (d *Downloader) importFile(t tracks.Track, src, ext string) (string, error) {
-	dest := d.Destination(t, ext)
+// or to <output>/<Artist> - <Title>.<ext> in flat mode. A file of an album
+// folder keeps its remote name and goes into AlbumDir.
+func (d *Downloader) importFile(t tracks.Track, src string, c *results.Candidate) (string, error) {
+	dest := d.Destination(t, c.Ext)
+	if c.AlbumFile {
+		dest = filepath.Join(d.AlbumDir(t), sanitizeFile(path.Base(slash(c.Filename))))
+	}
+	return d.place(src, dest)
+}
 
+// place moves src to dest unless a file is already there (and --force is off),
+// then removes the emptied directories of src under the downloads root.
+func (d *Downloader) place(src, dest string) (string, error) {
 	if _, err := os.Stat(dest); err == nil && !d.Config.Overwrite {
 		return dest, nil // already there; leave the download where it is
 	}
@@ -477,6 +488,28 @@ func (d *Downloader) Destination(t tracks.Track, ext string) string {
 		parts = append(parts, sanitize(t.Album))
 	}
 	return filepath.Join(append(parts, name)...)
+}
+
+// AlbumDir is the library folder of an album downloaded as a whole:
+// <output>/<Artist>/<Album>, or <output>/<Artist> - <Album> in flat mode.
+func (d *Downloader) AlbumDir(t tracks.Track) string {
+	artist := sanitize(match.PrimaryArtist(t.Artist))
+	if d.Config.Flat {
+		return filepath.Join(d.Config.OutputDir, sanitize(artist+" - "+t.Album))
+	}
+	return filepath.Join(d.Config.OutputDir, artist, sanitize(t.Album))
+}
+
+// sanitizeFile is sanitize for a file name: the extension survives truncation.
+func sanitizeFile(name string) string {
+	ext := path.Ext(name)
+	if len(ext) > 10 || strings.ContainsAny(ext, " ") {
+		ext = ""
+	}
+	if ext == "" {
+		return sanitize(name)
+	}
+	return sanitize(strings.TrimSuffix(name, ext)) + "." + sanitize(ext[1:])
 }
 
 // pruneEmptyDirs removes now-empty directories from dir up to (not including)

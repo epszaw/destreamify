@@ -41,6 +41,9 @@ type Candidate struct {
 	UploadSpeed int64   `json:"uploadSpeed"`
 	Score       float64 `json:"score"`
 	Failed      string  `json:"failed,omitempty"` // reason, if a download attempt failed
+	// AlbumFile: the file is part of an album folder downloaded as a whole; it
+	// keeps its remote name and goes into the album's folder in the library.
+	AlbumFile bool `json:"albumFile,omitempty"`
 }
 
 // Lossless reports whether the candidate is a lossless format.

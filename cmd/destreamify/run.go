@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/term"
 	"golang.org/x/time/rate"
 
+	"destreamify/internal/match"
 	"destreamify/internal/pipeline"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
@@ -43,6 +45,7 @@ type runOptions struct {
 	retryMissing    bool
 	includeReview   bool
 	force           bool
+	albumThreshold  int
 }
 
 type plan int
@@ -77,6 +80,8 @@ type runner struct {
 	// table) the queues stay open for retries until ctx is cancelled.
 	searchQ  chan int
 	dlQ      chan dlJob
+	albumQ   chan []int     // rows of one album, searched as a folder
+	bg       sync.WaitGroup // album extras downloads
 	keepOpen bool
 	mu       sync.Mutex
 	pending  int
@@ -391,15 +396,28 @@ type dlJob struct {
 // soon as its search finds it. It returns when the queues are closed: once all
 // work is done (or, with keepOpen, once ctx is cancelled).
 func (r *runner) work(ctx context.Context) {
+	groups := albumGroups(r.items, r.o.albumThreshold)
+	inAlbum := map[int]bool{}
+	for _, g := range groups {
+		for _, i := range g {
+			inAlbum[i] = true
+		}
+	}
 	r.searchQ = make(chan int, len(r.items))
 	r.dlQ = make(chan dlJob, len(r.items))
+	r.albumQ = make(chan []int, len(groups))
 	var initial []func()
+	for _, g := range groups {
+		initial = append(initial, func() { r.queueAlbum(g) })
+	}
 	for i, it := range r.items {
 		it.init.Row = i
 		r.send(it.init)
 		switch it.plan {
 		case planSearch:
-			initial = append(initial, func() { r.queueSearch(i) })
+			if !inAlbum[i] {
+				initial = append(initial, func() { r.queueSearch(i) })
+			}
 		case planDownload:
 			initial = append(initial, func() { r.queueDownload(dlJob{row: i, cands: it.cands}) })
 		}
@@ -422,16 +440,33 @@ func (r *runner) work(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range r.searchQ {
-				if ctx.Err() == nil {
-					if jctx, ok := r.begin(ctx, dlJob{row: i}); ok {
-						job, found := r.search(jctx, i)
-						if !r.finish(ctx, jctx, dlJob{row: i}, found) && found && r.add(1) {
-							r.dlQ <- job // still live: finish kept it
+			sq, aq := r.searchQ, r.albumQ
+			for sq != nil || aq != nil {
+				select {
+				case i, ok := <-sq:
+					if !ok {
+						sq = nil
+						continue
+					}
+					if ctx.Err() == nil {
+						if jctx, ok := r.begin(ctx, dlJob{row: i}); ok {
+							job, found := r.search(jctx, i)
+							if !r.finish(ctx, jctx, dlJob{row: i}, found) && found && r.add(1) {
+								r.dlQ <- job // still live: finish kept it
+							}
 						}
 					}
+					r.done(ctx)
+				case g, ok := <-aq:
+					if !ok {
+						aq = nil
+						continue
+					}
+					if ctx.Err() == nil {
+						r.album(ctx, g)
+					}
+					r.done(ctx)
 				}
-				r.done(ctx)
 			}
 		}()
 	}
@@ -452,6 +487,7 @@ func (r *runner) work(ctx context.Context) {
 	}
 	r.done(ctx) // queues filled
 	wg.Wait()
+	r.bg.Wait()
 }
 
 // retry searches again the given rows (failed or not found ones).
@@ -529,6 +565,15 @@ func (r *runner) queueSearch(i int) {
 	r.live[i] = true
 	r.mu.Unlock()
 	r.searchQ <- i
+}
+
+func (r *runner) queueAlbum(rows []int) {
+	r.mu.Lock()
+	for _, i := range rows {
+		r.live[i] = true // P works while the album is searched
+	}
+	r.mu.Unlock()
+	r.albumQ <- rows
 }
 
 func (r *runner) queueDownload(j dlJob) {
@@ -666,6 +711,7 @@ func (r *runner) closeQueues() {
 		r.closed = true
 		close(r.searchQ)
 		close(r.dlQ)
+		close(r.albumQ)
 	}
 }
 
@@ -693,6 +739,132 @@ func (r *runner) search(ctx context.Context, i int) (dlJob, bool) {
 		r.send(tui.Update{Row: i, Phase: tui.NotFound, Note: "not found"})
 	}
 	return dlJob{}, false
+}
+
+// albumGroups groups the rows to search by album (same primary artist and
+// album title). Albums with at least n such rows are returned; n <= 0 turns
+// album downloads off.
+func albumGroups(items []item, n int) [][]int {
+	if n <= 0 {
+		return nil
+	}
+	idx := map[string]int{}
+	var groups [][]int
+	for i, it := range items {
+		if it.plan != planSearch || strings.TrimSpace(it.track.Album) == "" {
+			continue
+		}
+		k := match.Normalize(match.PrimaryArtist(it.track.Artist)) + "\x00" + match.Normalize(match.BaseTitle(it.track.Album))
+		g, ok := idx[k]
+		if !ok {
+			g = len(groups)
+			idx[k] = g
+			groups = append(groups, nil)
+		}
+		groups[g] = append(groups[g], i)
+	}
+	out := groups[:0]
+	for _, g := range groups {
+		if len(g) >= n {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// album searches the rows of one album as a peer folder (--album-threshold).
+// When a folder holds enough of them, the whole folder is queued at the peer:
+// its tracks in the input are downloaded like any other row, the rest of the
+// folder (other tracks, cover, logs) in the background. Rows the folder does
+// not hold are searched one by one.
+func (r *runner) album(ctx context.Context, rows []int) {
+	ts := make([]tracks.Track, len(rows))
+	for k, i := range rows {
+		ts[k] = r.items[i].track
+		r.send(tui.Update{Row: i, Phase: tui.Searching, Note: "searching album"})
+	}
+	res := r.searcher.SearchAlbum(ctx, ts, r.o.albumThreshold)
+	if ctx.Err() != nil {
+		r.mu.Lock()
+		for _, i := range rows {
+			delete(r.live, i)
+		}
+		r.mu.Unlock()
+		for _, i := range rows {
+			r.send(tui.Update{Row: i, Phase: tui.Waiting, Note: "interrupted"})
+		}
+		return
+	}
+
+	name := ts[0].Artist + " - " + ts[0].Album
+	a := res.Album
+	if a == nil {
+		msg := ""
+		if res.Err != nil {
+			msg = " (" + res.Err.Error() + ")"
+		}
+		r.log.Printf("album    %s: no folder with %d+ of %d tracks, searching them one by one%s  queries=%q", name, r.o.albumThreshold, len(rows), msg, res.Queries)
+	} else {
+		r.log.Printf("album    %s: %d/%d tracks in %s from %s, %d file(s)  queries=%q", name, a.Matched, len(rows), a.Dir, a.Username, len(a.Files), res.Queries)
+		if err := r.dl.EnqueueAlbum(ctx, a); err != nil {
+			r.log.Printf("album    %s: enqueue: %v", name, err) // the rows enqueue their own files
+		}
+		if err := r.store.Update(func(f *results.File) {
+			for k, i := range rows {
+				if res.Tracks[k].Status == results.Found {
+					applySearch(f, r.items[i].key, res.Tracks[k])
+				}
+			}
+		}); err != nil {
+			r.log.Printf("saving state: %v", err)
+		}
+	}
+
+	var jobs []dlJob
+	var searches []int
+	r.mu.Lock()
+	paused := maps.Clone(r.paused) // rows paused meanwhile keep showing it; the workers park them
+	r.mu.Unlock()
+	for k, i := range rows {
+		var u tui.Update
+		if t := res.Tracks[k]; t.Status == results.Found {
+			jobs = append(jobs, dlJob{row: i, cands: t.Candidates})
+			u = tui.Update{Row: i, Phase: tui.Found, Note: "found · " + quality(&t.Candidates[0]) + " · album"}
+		} else {
+			searches = append(searches, i)
+			u = tui.Update{Row: i, Phase: tui.Waiting, Note: "not in the album folder"}
+		}
+		if !paused[i] {
+			r.send(u)
+		}
+	}
+	extras := a != nil && len(a.Extras) > 0
+	n := len(jobs) + len(searches)
+	if extras {
+		n++
+	}
+	if !r.add(n) {
+		return
+	}
+	for _, j := range jobs {
+		r.queueDownload(j)
+	}
+	for _, i := range searches {
+		r.queueSearch(i)
+	}
+	if extras {
+		r.bg.Add(1)
+		go func() {
+			defer r.bg.Done()
+			defer r.done(ctx)
+			got, err := r.dl.FetchFiles(ctx, a.Username, a.Extras, r.dl.AlbumDir(ts[0]))
+			if err != nil && ctx.Err() == nil {
+				r.log.Printf("album    %s: %d of %d other file(s) downloaded: %v", name, got, len(a.Extras), err)
+				return
+			}
+			r.log.Printf("album    %s: %d of %d other file(s) downloaded", name, got, len(a.Extras))
+		}()
+	}
 }
 
 // download tries the candidates of j. When ctx is cancelled it returns the
