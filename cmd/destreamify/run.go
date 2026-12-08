@@ -16,10 +16,12 @@ import (
 	"golang.org/x/term"
 	"golang.org/x/time/rate"
 
+	"destreamify/internal/library"
 	"destreamify/internal/match"
-	"destreamify/internal/pipeline"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
+	"destreamify/internal/source/soulseek"
 	"destreamify/internal/tracks"
 	"destreamify/internal/tui"
 )
@@ -65,15 +67,15 @@ type item struct {
 }
 
 type runner struct {
-	g        *globalFlags
-	o        runOptions
-	formats  pipeline.Formats
-	store    *results.Store
-	searcher *pipeline.Searcher
-	dl       *pipeline.Downloader
-	log      *log.Logger
-	items    []item
-	send     func(any)
+	g       *globalFlags
+	o       runOptions
+	formats source.Formats
+	store   *results.Store
+	sources source.Chain     // download strategies, most preferred first
+	lib     *library.Library // --output
+	log     *log.Logger
+	items   []item
+	send    func(any)
 
 	// Work queues. Every queued or running job is counted in pending; when it
 	// drops to zero the view gets Finished. With keepOpen (the interactive
@@ -93,7 +95,7 @@ type runner struct {
 
 	// Pausing with P and R in the table, guarded by mu. A paused row that is
 	// still queued is parked when a worker takes it; a running one has its job
-	// context cancelled with pipeline.ErrPaused and is parked when it stops.
+	// context cancelled with source.ErrPaused and is parked when it stops.
 	// Parked jobs are not counted in pending.
 	live    map[int]bool // queued or running
 	paused  map[int]bool
@@ -101,13 +103,13 @@ type runner struct {
 	running map[int]context.CancelCauseFunc
 }
 
-func newRunner(g *globalFlags, o runOptions, formats pipeline.Formats, store *results.Store, logger *log.Logger, client *slskd.Client) *runner {
-	r := &runner{
-		g: g, o: o, formats: formats, store: store, log: logger,
-		searcher: &pipeline.Searcher{
+func newRunner(g *globalFlags, o runOptions, formats source.Formats, store *results.Store, logger *log.Logger, client *slskd.Client) *runner {
+	lib := &library.Library{Dir: o.output, Flat: o.flat, Overwrite: o.force}
+	slsk := &soulseek.Strategy{
+		Searcher: &soulseek.Searcher{
 			Client:  client,
 			Limiter: rate.NewLimiter(rate.Every(o.window/time.Duration(o.perWindow)), min(o.perWindow, 5)),
-			Config: pipeline.SearchConfig{
+			Config: soulseek.SearchConfig{
 				Formats:         formats,
 				MinBitrate:      g.minBitrate,
 				AutoThreshold:   g.auto,
@@ -116,21 +118,24 @@ func newRunner(g *globalFlags, o runOptions, formats pipeline.Formats, store *re
 				Search:          slskd.SearchOptions{Timeout: o.searchTimeout},
 			},
 		},
-		dl: &pipeline.Downloader{
-			Client: client,
-			Logf:   logger.Printf,
-			Config: pipeline.DownloadConfig{
+		Downloader: &soulseek.Downloader{
+			Client:  client,
+			Library: lib,
+			Logf:    logger.Printf,
+			Config: soulseek.DownloadConfig{
 				DownloadsDir: o.slskdDownloads,
-				OutputDir:    o.output,
-				Flat:         o.flat,
 				QueueTimeout: o.queueTimeout,
 				StallTimeout: o.stallTimeout,
 				PollInterval: time.Second,
 				PerPeer:      o.perPeer,
 				PeerCooldown: o.peerCooldown,
-				Overwrite:    o.force,
 			},
 		},
+	}
+	r := &runner{
+		g: g, o: o, formats: formats, store: store, log: logger,
+		sources: source.Chain{slsk},
+		lib:     lib,
 	}
 	r.withReview.Store(o.includeReview)
 	r.live, r.paused, r.parked = map[int]bool{}, map[int]bool{}, map[int]dlJob{}
@@ -294,7 +299,7 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 				for k, i := range rows {
 					keys[k] = r.items[i].key
 				}
-				n := r.dl.SkipQueued(keys...)
+				n := r.sources.SkipQueued(keys...)
 				r.log.Printf("skip: %d queued download(s) moved to the next peer", n)
 				return n
 			})
@@ -347,11 +352,11 @@ func (r *runner) prepare(input []tracks.Track) error {
 				if r.o.force {
 					// Download again into --output, from the stored candidates
 					// when they still fit, otherwise after a new search.
-					cands := pipeline.Filter(res.Candidates, r.formats, r.g.minBitrate)
+					cands := source.Filter(res.Candidates, r.formats, r.g.minBitrate)
 					status := results.Pending
 					if len(cands) > 0 {
 						status = results.Found
-						pipeline.Rank(cands, r.formats, r.g.auto)
+						source.Rank(cands, r.formats, r.g.auto)
 						it.plan, it.cands = planDownload, cands
 						it.init = tui.Update{Phase: tui.Found, Note: "found · " + quality(&cands[0])}
 					}
@@ -372,8 +377,8 @@ func (r *runner) prepare(input []tracks.Track) error {
 					it.plan, it.init = planSkip, tui.Update{Phase: tui.Review, Note: uncertain(res)}
 					break
 				}
-				if cands := pipeline.Filter(res.Candidates, r.formats, r.g.minBitrate); len(cands) > 0 {
-					pipeline.Rank(cands, r.formats, r.g.auto)
+				if cands := source.Filter(res.Candidates, r.formats, r.g.minBitrate); len(cands) > 0 {
+					source.Rank(cands, r.formats, r.g.auto)
 					it.plan, it.cands = planDownload, cands
 					it.init = tui.Update{Phase: tui.Found, Note: "found · " + quality(&cands[0])}
 				}
@@ -396,7 +401,10 @@ type dlJob struct {
 // soon as its search finds it. It returns when the queues are closed: once all
 // work is done (or, with keepOpen, once ctx is cancelled).
 func (r *runner) work(ctx context.Context) {
-	groups := albumGroups(r.items, r.o.albumThreshold)
+	var groups [][]int
+	if r.sources.Albums() != nil {
+		groups = albumGroups(r.items, r.o.albumThreshold)
+	}
 	inAlbum := map[int]bool{}
 	for _, g := range groups {
 		for _, i := range g {
@@ -513,7 +521,7 @@ func (r *runner) includeReview(ctx context.Context, rows []int) {
 			var cands []results.Candidate
 			for _, res := range f.Results {
 				if res.Track.Key() == key && len(res.Candidates) > 0 {
-					cands = pipeline.Filter(res.Candidates, r.formats, r.g.minBitrate)
+					cands = source.Filter(res.Candidates, r.formats, r.g.minBitrate)
 					break
 				}
 			}
@@ -521,7 +529,7 @@ func (r *runner) includeReview(ctx context.Context, rows []int) {
 				r.send(tui.Update{Row: i, Phase: tui.Failed, Note: "no usable candidates"})
 				continue
 			}
-			pipeline.Rank(cands, r.formats, r.g.auto)
+			source.Rank(cands, r.formats, r.g.auto)
 			jobs = append(jobs, dlJob{row: i, cands: cands})
 		}
 	})
@@ -665,7 +673,7 @@ func (r *runner) pause(rows []int) {
 		r.paused[i] = true
 		n++
 		if cancel, ok := r.running[i]; ok {
-			cancel(pipeline.ErrPaused) // finish shows it as paused
+			cancel(source.ErrPaused) // finish shows it as paused
 		} else {
 			ups = append(ups, tui.Update{Row: i, Phase: tui.Paused, Note: "paused"})
 		}
@@ -718,7 +726,7 @@ func (r *runner) closeQueues() {
 func (r *runner) search(ctx context.Context, i int) (dlJob, bool) {
 	it := r.items[i]
 	r.send(tui.Update{Row: i, Phase: tui.Searching, Note: "searching"})
-	res := r.searcher.SearchTrack(ctx, it.track)
+	res := r.sources.Search(ctx, it.track)
 	if ctx.Err() != nil {
 		return dlJob{}, false // keep the previous status so the track is searched again
 	}
@@ -783,7 +791,8 @@ func (r *runner) album(ctx context.Context, rows []int) {
 		ts[k] = r.items[i].track
 		r.send(tui.Update{Row: i, Phase: tui.Searching, Note: "searching album"})
 	}
-	res := r.searcher.SearchAlbum(ctx, ts, r.o.albumThreshold)
+	albums := r.sources.Albums()
+	res := albums.SearchAlbum(ctx, ts, r.o.albumThreshold)
 	if ctx.Err() != nil {
 		r.mu.Lock()
 		for _, i := range rows {
@@ -805,8 +814,8 @@ func (r *runner) album(ctx context.Context, rows []int) {
 		}
 		r.log.Printf("album    %s: no folder with %d+ of %d tracks, searching them one by one%s  queries=%q", name, r.o.albumThreshold, len(rows), msg, res.Queries)
 	} else {
-		r.log.Printf("album    %s: %d/%d tracks in %s from %s, %d file(s)  queries=%q", name, a.Matched, len(rows), a.Dir, a.Username, len(a.Files), res.Queries)
-		if err := r.dl.EnqueueAlbum(ctx, a); err != nil {
+		r.log.Printf("album    %s: %d/%d tracks in %s, %d file(s)  queries=%q", name, a.Matched, len(rows), a.Where, a.Files, res.Queries)
+		if err := albums.QueueAlbum(ctx, a); err != nil {
 			r.log.Printf("album    %s: enqueue: %v", name, err) // the rows enqueue their own files
 		}
 		if err := r.store.Update(func(f *results.File) {
@@ -838,7 +847,7 @@ func (r *runner) album(ctx context.Context, rows []int) {
 			r.send(u)
 		}
 	}
-	extras := a != nil && len(a.Extras) > 0
+	extras := a != nil && a.Rest > 0
 	n := len(jobs) + len(searches)
 	if extras {
 		n++
@@ -857,12 +866,12 @@ func (r *runner) album(ctx context.Context, rows []int) {
 		go func() {
 			defer r.bg.Done()
 			defer r.done(ctx)
-			got, err := r.dl.FetchFiles(ctx, a.Username, a.Extras, r.dl.AlbumDir(ts[0]))
+			got, err := albums.FetchAlbumRest(ctx, a, r.lib.AlbumDir(ts[0]))
 			if err != nil && ctx.Err() == nil {
-				r.log.Printf("album    %s: %d of %d other file(s) downloaded: %v", name, got, len(a.Extras), err)
+				r.log.Printf("album    %s: %d of %d other file(s) downloaded: %v", name, got, a.Rest, err)
 				return
 			}
-			r.log.Printf("album    %s: %d of %d other file(s) downloaded", name, got, len(a.Extras))
+			r.log.Printf("album    %s: %d of %d other file(s) downloaded", name, got, a.Rest)
 		}()
 	}
 }
@@ -872,7 +881,7 @@ func (r *runner) album(ctx context.Context, rows []int) {
 func (r *runner) download(ctx context.Context, j dlJob) []results.Candidate {
 	it := r.items[j.row]
 	r.send(tui.Update{Row: j.row, Phase: tui.Downloading, Note: "starting"})
-	dest, cands, err := r.dl.Download(ctx, it.track, j.cands, func(p pipeline.Progress) {
+	dest, cands, err := r.sources.Download(ctx, it.track, j.cands, func(p source.Progress) {
 		r.send(progressUpdate(j.row, p))
 	})
 	if ctx.Err() != nil {
@@ -895,7 +904,7 @@ func (r *runner) download(ctx context.Context, j dlJob) []results.Candidate {
 	return nil
 }
 
-func progressUpdate(row int, p pipeline.Progress) tui.Update {
+func progressUpdate(row int, p source.Progress) tui.Update {
 	u := tui.Update{Row: row, Phase: tui.Downloading, Size: p.Size, Done: p.Transferred}
 	peer := p.Peer
 	if r := []rune(peer); len(r) > 16 { // keep the countdown visible in the note
@@ -905,11 +914,11 @@ func progressUpdate(row int, p pipeline.Progress) tui.Update {
 		peer = fmt.Sprintf("%s (%d/%d)", p.Peer, p.Attempt, p.Candidates)
 	}
 	switch p.Stage {
-	case pipeline.StageWaitPeer:
+	case source.StageWaitPeer:
 		u.Note = "waiting for a free peer"
-	case pipeline.StageConnecting:
+	case source.StageConnecting:
 		u.Note = "requesting from " + peer
-	case pipeline.StageQueued:
+	case source.StageQueued:
 		u.Queued = true
 		u.Note = "queued at " + peer
 		if p.QueuePlace > 0 {
@@ -922,9 +931,9 @@ func progressUpdate(row int, p pipeline.Progress) tui.Update {
 			}
 			u.Note += fmt.Sprintf(" · %s in %s", next, mmss(time.Until(p.GiveUpAt)))
 		}
-	case pipeline.StageTransferring, pipeline.StageImporting:
+	case source.StageTransferring, source.StageImporting:
 		u.Bar = true
-		if p.Stage == pipeline.StageImporting {
+		if p.Stage == source.StageImporting {
 			u.Done = p.Size
 		}
 	}
@@ -1016,7 +1025,7 @@ func firstUsable(cs []results.Candidate) *results.Candidate {
 // with the failure reasons of this run) and keeps the stored ones that were
 // filtered out by --format, so a later run with other formats can still use them.
 func mergeCandidates(tried, stored []results.Candidate) []results.Candidate {
-	key := func(c results.Candidate) string { return c.Username + "\x00" + c.Filename }
+	key := func(c results.Candidate) string { return source.Of(c) + "\x00" + c.Username + "\x00" + c.Filename }
 	seen := map[string]bool{}
 	out := make([]results.Candidate, 0, len(stored))
 	for _, c := range tried {

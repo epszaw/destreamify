@@ -1,4 +1,4 @@
-package pipeline
+package source
 
 import (
 	"fmt"
@@ -7,6 +7,9 @@ import (
 
 	"destreamify/internal/results"
 )
+
+// IsAudio reports whether ext (lowercase, without dot) is an audio format.
+func IsAudio(ext string) bool { return audioExts[ext] }
 
 // audioExts are the extensions considered audio at all.
 var audioExts = map[string]bool{
@@ -61,9 +64,9 @@ func (f Formats) Allows(ext string) bool { return f.Rank(ext) >= 0 }
 
 func (f Formats) String() string { return strings.Join(f, ",") }
 
-// qualityTier orders files of the same format: lower is better.
+// QualityTier orders files of the same format: lower is better.
 // Lossless files are all tier 0; lossy files are bucketed by bitrate.
-func qualityTier(c results.Candidate) int {
+func QualityTier(c results.Candidate) int {
 	if c.Lossless() {
 		return 0
 	}
@@ -114,7 +117,7 @@ func Rank(cands []results.Candidate, formats Formats, auto float64) {
 		if pa, pb := formats.Rank(a.Ext), formats.Rank(b.Ext); pa != pb {
 			return pa < pb
 		}
-		if qa, qb := qualityTier(a), qualityTier(b); qa != qb {
+		if qa, qb := QualityTier(a), QualityTier(b); qa != qb {
 			return qa < qb
 		}
 		if a.FreeSlot != b.FreeSlot {

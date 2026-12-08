@@ -1,5 +1,5 @@
-// Package pipeline runs the search and download phases against slskd.
-package pipeline
+// Package soulseek is the Soulseek download strategy: it searches and downloads through slskd.
+package soulseek
 
 import (
 	"context"
@@ -12,16 +12,17 @@ import (
 	"destreamify/internal/match"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
 	"destreamify/internal/tracks"
 )
 
 // SearchConfig tunes the search phase.
 type SearchConfig struct {
-	Formats         Formats // allowed formats, best first
-	MinBitrate      int     // kbps; lossy files below are dropped (0 = keep all)
-	AutoThreshold   float64 // >= : found
-	ReviewThreshold float64 // >= : review; below: ignored
-	MaxCandidates   int     // candidates kept per track
+	Formats         source.Formats // allowed formats, best first
+	MinBitrate      int            // kbps; lossy files below are dropped (0 = keep all)
+	AutoThreshold   float64        // >= : found
+	ReviewThreshold float64        // >= : review; below: ignored
+	MaxCandidates   int            // candidates kept per track
 	Search          slskd.SearchOptions
 }
 
@@ -77,7 +78,7 @@ func (s *Searcher) SearchTrack(ctx context.Context, t tracks.Track) results.Resu
 	for _, c := range byKey {
 		cands = append(cands, c)
 	}
-	Rank(cands, s.Config.Formats, s.Config.AutoThreshold)
+	source.Rank(cands, s.Config.Formats, s.Config.AutoThreshold)
 	if n := s.Config.MaxCandidates; n > 0 && len(cands) > n {
 		cands = cands[:n]
 	}
@@ -103,7 +104,7 @@ func (s *Searcher) candidate(want match.Want, r slskd.SearchResponse, f slskd.Fi
 	if ext == "" {
 		ext = strings.ToLower(strings.TrimPrefix(path.Ext(strings.ReplaceAll(f.Filename, `\`, "/")), "."))
 	}
-	if !audioExts[ext] || !s.Config.Formats.Allows(ext) {
+	if !source.IsAudio(ext) || !s.Config.Formats.Allows(ext) {
 		return results.Candidate{}, false
 	}
 	if s.Config.MinBitrate > 0 && !results.IsLossless(ext) && f.BitRate > 0 && f.BitRate < s.Config.MinBitrate {
@@ -114,6 +115,7 @@ func (s *Searcher) candidate(want match.Want, r slskd.SearchResponse, f slskd.Fi
 		return results.Candidate{}, false
 	}
 	return results.Candidate{
+		Source:      source.Soulseek,
 		Username:    r.Username,
 		Filename:    f.Filename,
 		Size:        f.Size,

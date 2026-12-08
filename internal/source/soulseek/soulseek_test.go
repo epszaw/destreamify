@@ -1,4 +1,4 @@
-package pipeline
+package soulseek
 
 import (
 	"context"
@@ -15,12 +15,14 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"destreamify/internal/library"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
 	"destreamify/internal/tracks"
 )
 
-// fakeSlskd emulates the subset of the slskd API the pipeline uses. Downloads
+// fakeSlskd emulates the subset of the slskd API the strategy uses. Downloads
 // from "good" succeed by writing the file into downloadsDir; "bad" rejects.
 type fakeSlskd struct {
 	t            *testing.T
@@ -129,7 +131,7 @@ func TestSearchAndDownload(t *testing.T) {
 		Client:  client,
 		Limiter: rate.NewLimiter(rate.Inf, 1),
 		Config: SearchConfig{
-			Formats: Formats{"flac", "mp3"}, MinBitrate: 192,
+			Formats: source.Formats{"flac", "mp3"}, MinBitrate: 192,
 			AutoThreshold: 0.85, ReviewThreshold: 0.65, MaxCandidates: 10,
 			Search: slskd.SearchOptions{Timeout: time.Second, PollInterval: time.Millisecond},
 		},
@@ -151,10 +153,10 @@ func TestSearchAndDownload(t *testing.T) {
 	}
 
 	d := &Downloader{
-		Client: client,
+		Client:  client,
+		Library: &library.Library{Dir: filepath.Join(tmp, "library")},
 		Config: DownloadConfig{
 			DownloadsDir: fake.downloadsDir,
-			OutputDir:    filepath.Join(tmp, "library"),
 			QueueTimeout: 5 * time.Second,
 			StallTimeout: 5 * time.Second,
 			PollInterval: 10 * time.Millisecond,
@@ -192,9 +194,10 @@ func TestOverwhelmedPeerCooldown(t *testing.T) {
 	defer srv.Close()
 
 	d := &Downloader{
-		Client: slskd.New(srv.URL, ""),
+		Client:  slskd.New(srv.URL, ""),
+		Library: &library.Library{Dir: filepath.Join(tmp, "library")},
 		Config: DownloadConfig{
-			DownloadsDir: fake.downloadsDir, OutputDir: filepath.Join(tmp, "library"),
+			DownloadsDir: fake.downloadsDir,
 			QueueTimeout: 5 * time.Second, StallTimeout: 5 * time.Second,
 			PollInterval: 10 * time.Millisecond, PerPeer: 1, PeerCooldown: time.Minute,
 		},
@@ -221,9 +224,10 @@ func TestSkipQueued(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	d := &Downloader{
-		Client: slskd.New(srv.URL, ""),
+		Client:  slskd.New(srv.URL, ""),
+		Library: &library.Library{Dir: filepath.Join(tmp, "library")},
 		Config: DownloadConfig{
-			DownloadsDir: fake.downloadsDir, OutputDir: filepath.Join(tmp, "library"),
+			DownloadsDir: fake.downloadsDir,
 			QueueTimeout: time.Hour, StallTimeout: time.Hour, PollInterval: 10 * time.Millisecond, PerPeer: 1,
 		},
 	}
@@ -234,15 +238,15 @@ func TestSkipQueued(t *testing.T) {
 		{Username: "slow", Filename: `@@s\Artist\Album\Song.flac`, Size: 10, Ext: "flac"},
 		{Username: "good", Filename: `@@g\Artist\Album\Song.flac`, Size: 20, Ext: "flac"},
 	}
-	queued := make(chan Progress, 1)
+	queued := make(chan source.Progress, 1)
 	type result struct {
 		cands []results.Candidate
 		err   error
 	}
 	done := make(chan result, 1)
 	go func() {
-		_, cs, err := d.Download(context.Background(), tracks.Track{Artist: "Artist", Title: "Song"}, cands, func(p Progress) {
-			if p.Stage == StageQueued {
+		_, cs, err := d.Download(context.Background(), tracks.Track{Artist: "Artist", Title: "Song"}, cands, func(p source.Progress) {
+			if p.Stage == source.StageQueued {
 				select {
 				case queued <- p:
 				default:
@@ -252,7 +256,7 @@ func TestSkipQueued(t *testing.T) {
 		done <- result{cs, err}
 	}()
 
-	var p Progress
+	var p source.Progress
 	select {
 	case p = <-queued:
 	case <-time.After(5 * time.Second):
@@ -280,7 +284,7 @@ func TestSkipQueued(t *testing.T) {
 	}
 }
 
-// TestPause: a download cancelled with ErrPaused cancels its transfer in slskd
+// TestPause: a download cancelled with source.ErrPaused cancels its transfer in slskd
 // and keeps the candidate untried; a plain cancel leaves the transfer alone.
 func TestPause(t *testing.T) {
 	for _, pause := range []bool{true, false} {
@@ -288,9 +292,10 @@ func TestPause(t *testing.T) {
 		fake := &fakeSlskd{t: t, downloadsDir: filepath.Join(tmp, "downloads"), transfers: map[string][]slskd.Transfer{}}
 		srv := httptest.NewServer(fake)
 		d := &Downloader{
-			Client: slskd.New(srv.URL, ""),
+			Client:  slskd.New(srv.URL, ""),
+			Library: &library.Library{Dir: filepath.Join(tmp, "library")},
 			Config: DownloadConfig{
-				DownloadsDir: fake.downloadsDir, OutputDir: filepath.Join(tmp, "library"),
+				DownloadsDir: fake.downloadsDir,
 				QueueTimeout: time.Hour, StallTimeout: time.Hour, PollInterval: 10 * time.Millisecond, PerPeer: 1,
 			},
 		}
@@ -302,8 +307,8 @@ func TestPause(t *testing.T) {
 			var err error
 			_, cands, err = d.Download(ctx, tracks.Track{Artist: "Artist", Title: "Song"},
 				[]results.Candidate{{Username: "slow", Filename: `@@s\Artist\Album\Song.flac`, Size: 10, Ext: "flac"}},
-				func(p Progress) {
-					if p.Stage == StageQueued {
+				func(p source.Progress) {
+					if p.Stage == source.StageQueued {
 						select {
 						case queued <- struct{}{}:
 						default:
@@ -318,7 +323,7 @@ func TestPause(t *testing.T) {
 			t.Fatal("never queued")
 		}
 		if pause {
-			cancel(ErrPaused)
+			cancel(source.ErrPaused)
 		} else {
 			cancel(nil)
 		}
@@ -343,31 +348,5 @@ func TestPause(t *testing.T) {
 			t.Errorf("plain cancel removed the transfer: %v", fake.deleted)
 		}
 		srv.Close()
-	}
-}
-
-func TestDestination(t *testing.T) {
-	tr := tracks.Track{Artist: "Sunn O)));Boris", Title: "Etna", Album: "Altar"}
-	nested := &Downloader{Config: DownloadConfig{OutputDir: "out"}}
-	if got := nested.Destination(tr, "flac"); got != filepath.Join("out", "Sunn O)))", "Altar", "Sunn O))) - Etna.flac") {
-		t.Errorf("nested: %s", got)
-	}
-	flat := &Downloader{Config: DownloadConfig{OutputDir: "out", Flat: true}}
-	if got := flat.Destination(tr, "mp3"); got != filepath.Join("out", "Sunn O))) - Etna.mp3") {
-		t.Errorf("flat: %s", got)
-	}
-}
-
-func TestSanitize(t *testing.T) {
-	cases := map[string]string{
-		"Spider-Man: Into the Spider-Verse": "Spider-Man - Into the Spider-Verse",
-		"F*CK LOVE 3: OVER YOU":             "F_CK LOVE 3 - OVER YOU",
-		"AC/DC":                             "AC_DC",
-		"...hidden.":                        "hidden",
-	}
-	for in, want := range cases {
-		if got := sanitize(in); got != want {
-			t.Errorf("sanitize(%q) = %q, want %q", in, got, want)
-		}
 	}
 }

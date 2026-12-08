@@ -14,8 +14,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"destreamify/internal/pipeline"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
 )
 
 // version is set at build time: -ldflags "-X main.version=1.2.3".
@@ -30,7 +30,7 @@ type globalFlags struct {
 	auto       float64
 }
 
-func (g *globalFlags) formats() (pipeline.Formats, error) { return pipeline.ParseFormats(g.format) }
+func (g *globalFlags) formats() (source.Formats, error) { return source.ParseFormats(g.format) }
 
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {

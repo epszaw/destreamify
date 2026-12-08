@@ -1,4 +1,4 @@
-package pipeline
+package soulseek
 
 import (
 	"context"
@@ -10,9 +10,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"destreamify/internal/library"
 	"destreamify/internal/match"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
 	"destreamify/internal/tracks"
 )
 
@@ -23,25 +25,14 @@ var albumExtras = map[string]bool{
 	"cue": true, "log": true,
 }
 
-// Album is a folder of one peer that holds several wanted tracks.
-type Album struct {
+// Folder is a folder of one peer that holds several wanted tracks: the
+// Data of a source.Album found by SearchAlbum.
+type Folder struct {
 	Username string
 	Dir      string              // remote folder path
 	Files    []slskd.EnqueueFile // every file of the folder to download, wanted tracks included
 	Extras   []slskd.EnqueueFile // the files of Files that are not wanted tracks
 	Matched  int                 // how many wanted tracks the folder holds
-}
-
-// AlbumResult is the outcome of SearchAlbum.
-type AlbumResult struct {
-	Queries []string
-	// Album is the best folder, or nil when no folder holds enough tracks.
-	Album *Album
-	// Tracks has one result per wanted track, in order: Found with the folder's
-	// file as the first candidate (AlbumFile set), or Pending when the folder
-	// does not hold the track and it needs a search of its own.
-	Tracks []results.Result
-	Err    error // the last search error, when no folder was found
 }
 
 // AlbumQueries returns search strings for an album, most specific first.
@@ -88,9 +79,9 @@ func fileExt(f slskd.File) string {
 // SearchAlbum looks for one peer folder that holds at least min of the wanted
 // tracks, which must be from the same album. It runs AlbumQueries until a
 // folder holds enough of them.
-func (s *Searcher) SearchAlbum(ctx context.Context, ts []tracks.Track, min int) AlbumResult {
+func (s *Searcher) SearchAlbum(ctx context.Context, ts []tracks.Track, min int) source.AlbumResult {
 	now := time.Now()
-	var out AlbumResult
+	var out source.AlbumResult
 	if len(ts) == 0 {
 		return out
 	}
@@ -155,7 +146,14 @@ func (s *Searcher) SearchAlbum(ctx context.Context, ts []tracks.Track, min int) 
 		return out
 	}
 
-	out.Album = s.albumFiles(best, picked, has)
+	f := s.albumFiles(best, picked, has)
+	out.Album = &source.Album{
+		Where:   f.Dir + " from " + f.Username,
+		Matched: f.Matched,
+		Files:   len(f.Files),
+		Rest:    len(f.Extras),
+		Data:    f,
+	}
 	for i := range ts {
 		if !has[i] {
 			continue
@@ -175,7 +173,7 @@ func (s *Searcher) SearchAlbum(ctx context.Context, ts []tracks.Track, min int) 
 				}
 			}
 		}
-		Rank(others, s.Config.Formats, s.Config.AutoThreshold)
+		source.Rank(others, s.Config.Formats, s.Config.AutoThreshold)
 		cands = append(cands, others...)
 		if n := s.Config.MaxCandidates; n > 0 && len(cands) > n {
 			cands = cands[:n]
@@ -235,7 +233,7 @@ func (s *Searcher) betterFolder(an int, a results.Candidate, bn int, b results.C
 	if pa, pb := f.Rank(a.Ext), f.Rank(b.Ext); pa != pb {
 		return pa < pb
 	}
-	if qa, qb := qualityTier(a), qualityTier(b); qa != qb {
+	if qa, qb := source.QualityTier(a), source.QualityTier(b); qa != qb {
 		return qa < qb
 	}
 	if a.FreeSlot != b.FreeSlot {
@@ -278,8 +276,8 @@ func (s *Searcher) assign(wants []match.Want, fo *albumFolder) ([]results.Candid
 // albumFiles lists what to download from the folder: the audio files in the
 // formats of the picked tracks (so a folder with both FLAC and MP3 copies is
 // not fetched twice), cover art and rip logs.
-func (s *Searcher) albumFiles(fo *albumFolder, picked []results.Candidate, has []bool) *Album {
-	a := &Album{Username: fo.peer.Username, Dir: fo.dir, Matched: count(has)}
+func (s *Searcher) albumFiles(fo *albumFolder, picked []results.Candidate, has []bool) *Folder {
+	a := &Folder{Username: fo.peer.Username, Dir: fo.dir, Matched: count(has)}
 	wanted, exts := map[string]bool{}, map[string]bool{}
 	for i, h := range has {
 		if h {
@@ -290,7 +288,7 @@ func (s *Searcher) albumFiles(fo *albumFolder, picked []results.Candidate, has [
 	for _, f := range fo.files {
 		ext := fileExt(f)
 		keep := albumExtras[ext]
-		if audioExts[ext] {
+		if source.IsAudio(ext) {
 			keep = exts[ext] && !(s.Config.MinBitrate > 0 && !results.IsLossless(ext) && f.BitRate > 0 && f.BitRate < s.Config.MinBitrate)
 		}
 		if !keep && !wanted[f.Filename] {
@@ -309,7 +307,7 @@ func (s *Searcher) albumFiles(fo *albumFolder, picked []results.Candidate, has [
 // request, skipping files that slskd already has from an earlier attempt.
 // The wanted tracks are then downloaded with Download (it follows the queued
 // transfers) and the other files with FetchFiles.
-func (d *Downloader) EnqueueAlbum(ctx context.Context, a *Album) error {
+func (d *Downloader) EnqueueAlbum(ctx context.Context, a *Folder) error {
 	if d.coolingDown(a.Username) {
 		return fmt.Errorf("peer %s is cooling down", a.Username)
 	}
@@ -375,7 +373,7 @@ func (d *Downloader) FetchFiles(ctx context.Context, user string, files []slskd.
 				c := results.Candidate{Username: user, Filename: f.Filename, Size: f.Size}
 				src, err := d.waitLocate(ctx, &c)
 				if err == nil {
-					_, err = d.place(src, filepath.Join(dir, sanitizeFile(path.Base(slash(f.Filename)))))
+					_, err = d.place(src, filepath.Join(dir, library.SanitizeFile(path.Base(slash(f.Filename)))))
 				}
 				if err != nil {
 					d.logf("  ✗ %s from %s: %v", path.Base(slash(f.Filename)), user, err)

@@ -28,6 +28,9 @@ const (
 
 // Candidate is a remote file that may be the wanted track.
 type Candidate struct {
+	// Source is the download strategy the candidate came from (empty: soulseek,
+	// for state written before there were others).
+	Source      string  `json:"source,omitempty"`
 	Username    string  `json:"username"`
 	Filename    string  `json:"filename"`
 	Size        int64   `json:"size"`

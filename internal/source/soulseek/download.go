@@ -1,10 +1,9 @@
-package pipeline
+package soulseek
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -14,31 +13,30 @@ import (
 	"sync"
 	"time"
 
-	"destreamify/internal/match"
+	"destreamify/internal/library"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
 	"destreamify/internal/tracks"
 )
 
 // DownloadConfig tunes the download phase.
 type DownloadConfig struct {
 	DownloadsDir string        // slskd downloads directory as seen from this machine
-	OutputDir    string        // where finished files are moved
-	Flat         bool          // put every file directly into OutputDir (no Artist/Album dirs)
 	QueueTimeout time.Duration // give up on a peer whose queue does not move
 	StallTimeout time.Duration // give up on a transfer that stops progressing
 	PollInterval time.Duration
 	PerPeer      int           // max simultaneous transfers from one peer (default 1)
 	PeerCooldown time.Duration // skip a peer this long after it was overwhelmed/unreachable
 	LocateWait   time.Duration // how long to wait for slskd to move a finished file (default 30s)
-	Overwrite    bool          // replace a file already at the destination (otherwise it is kept)
 }
 
 // Downloader fetches candidates through slskd and moves them into the library.
 // It is safe for concurrent use; per-peer limits are shared across goroutines.
 type Downloader struct {
-	Client *slskd.Client
-	Config DownloadConfig
+	Client  *slskd.Client
+	Library *library.Library // where finished files are moved
+	Config  DownloadConfig
 	// Logf receives progress lines; may be nil.
 	Logf func(format string, args ...any)
 
@@ -143,36 +141,13 @@ func peerUnavailable(err error) bool {
 	return false
 }
 
-// Stage is the step a track download is at.
-type Stage int
-
-const (
-	StageWaitPeer     Stage = iota // every usable peer is busy with another track
-	StageConnecting                // enqueue request sent to a peer
-	StageQueued                    // waiting in the peer's upload queue
-	StageTransferring              // bytes are flowing
-	StageImporting                 // finished, moving into the library
-)
-
-// Progress describes the attempt in flight for one track.
-type Progress struct {
-	Stage       Stage
-	Peer        string
-	Attempt     int // 1-based number of the candidate being tried
-	Candidates  int
-	QueuePlace  int       // place in the peer's queue when known
-	GiveUpAt    time.Time // StageQueued: when --queue-timeout moves on to the next candidate
-	Transferred int64
-	Size        int64
-}
-
 // Download tries candidates in rank order until one succeeds, skipping peers
 // that are busy with another track or cooling down. It returns the library path
 // and the candidates with failure reasons filled in. report (may be nil)
 // receives progress updates.
-func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []results.Candidate, report func(Progress)) (string, []results.Candidate, error) {
+func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []results.Candidate, report func(source.Progress)) (string, []results.Candidate, error) {
 	if report == nil {
-		report = func(Progress) {}
+		report = func(source.Progress) {}
 	}
 	cands = append([]results.Candidate(nil), cands...)
 	attempts := 0
@@ -198,7 +173,7 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 			if !waitable {
 				return "", cands, errors.New("all remaining peers are unavailable; run again later")
 			}
-			report(Progress{Stage: StageWaitPeer, Attempt: attempts, Candidates: len(cands)})
+			report(source.Progress{Stage: source.StageWaitPeer, Attempt: attempts, Candidates: len(cands)})
 			select {
 			case <-ctx.Done():
 				return "", cands, ctx.Err()
@@ -209,21 +184,21 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 
 		c := &cands[idx]
 		attempts++
-		base := Progress{Peer: c.Username, Attempt: attempts, Candidates: len(cands), Size: c.Size}
-		rep := func(s Stage, place int, done int64, giveUp time.Time) {
+		base := source.Progress{Peer: c.Username, Attempt: attempts, Candidates: len(cands), Size: c.Size}
+		rep := func(s source.Stage, place int, done int64, giveUp time.Time) {
 			p := base
 			p.Stage, p.QueuePlace, p.Transferred, p.GiveUpAt = s, place, done, giveUp
 			report(p)
 		}
-		rep(StageConnecting, 0, 0, time.Time{})
+		rep(source.StageConnecting, 0, 0, time.Time{})
 		local, err := d.fetch(ctx, t.Key(), c, rep)
 		d.release(c.Username, err)
-		if err != nil && errors.Is(context.Cause(ctx), ErrPaused) {
+		if err != nil && errors.Is(context.Cause(ctx), source.ErrPaused) {
 			d.abandon(c)
 			return "", cands, ctx.Err()
 		}
 		if err == nil {
-			rep(StageImporting, 0, c.Size, time.Time{})
+			rep(source.StageImporting, 0, c.Size, time.Time{})
 			dest, err := d.importFile(t, local, c)
 			if err != nil {
 				return "", cands, err
@@ -238,12 +213,6 @@ func (d *Downloader) Download(ctx context.Context, t tracks.Track, cands []resul
 	}
 }
 
-// ErrPaused is the cause to cancel a Download's context with when the user
-// pauses it: the transfer is then cancelled in slskd too, so it stops using
-// the peer's queue slot and bandwidth. Plain cancellation (the run stops)
-// leaves the transfer to slskd, and the next run picks it up.
-var ErrPaused = errors.New("paused")
-
 var (
 	errQueueTimeout = errors.New("queued too long")
 	errStalled      = errors.New("transfer stalled")
@@ -251,7 +220,7 @@ var (
 	errSkipped      = errors.New("skipped while queued")
 )
 
-func (d *Downloader) fetch(ctx context.Context, key string, c *results.Candidate, rep func(Stage, int, int64, time.Time)) (string, error) {
+func (d *Downloader) fetch(ctx context.Context, key string, c *results.Candidate, rep func(source.Stage, int, int64, time.Time)) (string, error) {
 	// Leftovers from earlier runs: reuse a success, clear failures, follow active ones.
 	active := false
 	existing, err := d.Client.UserDownloads(ctx, c.Username)
@@ -336,7 +305,7 @@ func (d *Downloader) fetch(ctx context.Context, key string, c *results.Candidate
 			}
 			return "", errors.New(reason)
 		case t.InProgress():
-			rep(StageTransferring, 0, t.BytesTransferred, time.Time{})
+			rep(source.StageTransferring, 0, t.BytesTransferred, time.Time{})
 			if t.BytesTransferred != lastBytes {
 				lastBytes, lastProgress = t.BytesTransferred, now
 			} else if now.Sub(lastProgress) > d.Config.StallTimeout {
@@ -344,7 +313,7 @@ func (d *Downloader) fetch(ctx context.Context, key string, c *results.Candidate
 				return "", errStalled
 			}
 		default: // Requested, Queued, Initializing
-			rep(StageQueued, t.PlaceInQueue, 0, start.Add(d.Config.QueueTimeout))
+			rep(source.StageQueued, t.PlaceInQueue, 0, start.Add(d.Config.QueueTimeout))
 			lastProgress = now
 			if now.Sub(start) > d.Config.QueueTimeout {
 				d.cancel(c.Username, t.ID)
@@ -445,71 +414,18 @@ func (d *Downloader) locate(c *results.Candidate) (string, error) {
 	return best, nil
 }
 
-// importFile moves a finished download to <output>/<Artist>/<Album>/<Artist> - <Title>.<ext>,
-// or to <output>/<Artist> - <Title>.<ext> in flat mode. A file of an album
-// folder keeps its remote name and goes into AlbumDir.
+// importFile moves a finished download into the library and removes the
+// emptied directories it leaves in the slskd downloads directory.
 func (d *Downloader) importFile(t tracks.Track, src string, c *results.Candidate) (string, error) {
-	dest := d.Destination(t, c.Ext)
-	if c.AlbumFile {
-		dest = filepath.Join(d.AlbumDir(t), sanitizeFile(path.Base(slash(c.Filename))))
-	}
-	return d.place(src, dest)
+	return d.place(src, d.Library.Path(t, c, slash(c.Filename)))
 }
 
-// place moves src to dest unless a file is already there (and --force is off),
-// then removes the emptied directories of src under the downloads root.
 func (d *Downloader) place(src, dest string) (string, error) {
-	if _, err := os.Stat(dest); err == nil && !d.Config.Overwrite {
-		return dest, nil // already there; leave the download where it is
+	dest, err := d.Library.Place(src, dest)
+	if err == nil {
+		d.pruneEmptyDirs(filepath.Dir(src))
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.Rename(src, dest); err != nil {
-		// Different filesystems: copy, then remove the source.
-		if err := copyFile(src, dest); err != nil {
-			return "", err
-		}
-		_ = os.Remove(src)
-	}
-	d.pruneEmptyDirs(filepath.Dir(src))
-	return dest, nil
-}
-
-// Destination is the output path of a track with the given extension.
-func (d *Downloader) Destination(t tracks.Track, ext string) string {
-	artist := sanitize(match.PrimaryArtist(t.Artist))
-	name := sanitize(artist+" - "+t.Title) + "." + ext
-	if d.Config.Flat {
-		return filepath.Join(d.Config.OutputDir, name)
-	}
-	parts := []string{d.Config.OutputDir, artist}
-	if t.Album != "" {
-		parts = append(parts, sanitize(t.Album))
-	}
-	return filepath.Join(append(parts, name)...)
-}
-
-// AlbumDir is the library folder of an album downloaded as a whole:
-// <output>/<Artist>/<Album>, or <output>/<Artist> - <Album> in flat mode.
-func (d *Downloader) AlbumDir(t tracks.Track) string {
-	artist := sanitize(match.PrimaryArtist(t.Artist))
-	if d.Config.Flat {
-		return filepath.Join(d.Config.OutputDir, sanitize(artist+" - "+t.Album))
-	}
-	return filepath.Join(d.Config.OutputDir, artist, sanitize(t.Album))
-}
-
-// sanitizeFile is sanitize for a file name: the extension survives truncation.
-func sanitizeFile(name string) string {
-	ext := path.Ext(name)
-	if len(ext) > 10 || strings.ContainsAny(ext, " ") {
-		ext = ""
-	}
-	if ext == "" {
-		return sanitize(name)
-	}
-	return sanitize(strings.TrimSuffix(name, ext)) + "." + sanitize(ext[1:])
+	return dest, err
 }
 
 // pruneEmptyDirs removes now-empty directories from dir up to (not including)
@@ -529,51 +445,4 @@ func (d *Downloader) pruneEmptyDirs(dir string) {
 		}
 		dir = filepath.Dir(abs)
 	}
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	tmp := dst + ".part"
-	out, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dst)
-}
-
-func sanitize(s string) string {
-	s = strings.ReplaceAll(s, ": ", " - ")
-	s = strings.Map(func(r rune) rune {
-		switch r {
-		case ':':
-			return '-'
-		case '/', '\\', '*', '?', '"', '<', '>', '|':
-			return '_'
-		}
-		if r < 0x20 {
-			return -1
-		}
-		return r
-	}, s)
-	s = strings.Trim(strings.Join(strings.Fields(s), " "), ". ")
-	if r := []rune(s); len(r) > 120 {
-		s = strings.TrimSpace(string(r[:120]))
-	}
-	if s == "" {
-		s = "_"
-	}
-	return s
 }

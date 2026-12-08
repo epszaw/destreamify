@@ -1,4 +1,4 @@
-package pipeline
+package source
 
 import (
 	"testing"
@@ -55,5 +55,17 @@ func TestRankPrefersMp3Quality(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got %v, want %v", got, want)
 		}
+	}
+}
+
+func TestRankPrefersAlbumFile(t *testing.T) {
+	cands := []results.Candidate{
+		{Username: "a", Ext: "flac", Score: 0.95, FreeSlot: true},
+		{Username: "b", Ext: "mp3", BitRate: 320, Score: 0.9, AlbumFile: true},
+		{Username: "c", Ext: "flac", Score: 0.5, AlbumFile: true}, // not a confident match
+	}
+	Rank(cands, Formats{"flac", "mp3"}, 0.85)
+	if cands[0].Username != "b" || cands[1].Username != "a" {
+		t.Errorf("order = %s %s %s", cands[0].Username, cands[1].Username, cands[2].Username)
 	}
 }

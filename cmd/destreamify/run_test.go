@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"destreamify/internal/pipeline"
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
+	"destreamify/internal/source"
 	"destreamify/internal/tracks"
 	"destreamify/internal/tui"
 )
@@ -301,7 +301,7 @@ func TestIncludeReview(t *testing.T) {
 }
 
 func TestProgressUpdateCountdown(t *testing.T) {
-	p := pipeline.Progress{Stage: pipeline.StageQueued, Peer: "Ransome", Attempt: 1, Candidates: 10,
+	p := source.Progress{Stage: source.StageQueued, Peer: "Ransome", Attempt: 1, Candidates: 10,
 		QueuePlace: 4, GiveUpAt: time.Now().Add(7*time.Minute + 12*time.Second)}
 	u := progressUpdate(0, p)
 	if !u.Queued || u.Note != "queued at Ransome (1/10), #4 · next peer in 7:12" {
@@ -370,7 +370,7 @@ func TestPauseResume(t *testing.T) {
 		t.Fatal("begin")
 	}
 	r.pause([]int{1})
-	if !errors.Is(context.Cause(jctx), pipeline.ErrPaused) {
+	if !errors.Is(context.Cause(jctx), source.ErrPaused) {
 		t.Fatalf("job context: %v", context.Cause(jctx))
 	}
 	if !r.finish(ctx, jctx, j, false) || last().Phase != tui.Paused {
