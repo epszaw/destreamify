@@ -7,6 +7,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"destreamify/internal/results"
 	"destreamify/internal/slskd"
 	"destreamify/internal/source"
+	"destreamify/internal/source/archive"
 	"destreamify/internal/source/soulseek"
 	"destreamify/internal/tracks"
 	"destreamify/internal/tui"
@@ -48,6 +50,7 @@ type runOptions struct {
 	includeReview   bool
 	force           bool
 	albumThreshold  int
+	sources         []string // strategy names, most preferred first; empty: soulseek
 }
 
 type plan int
@@ -134,13 +137,68 @@ func newRunner(g *globalFlags, o runOptions, formats source.Formats, store *resu
 	}
 	r := &runner{
 		g: g, o: o, formats: formats, store: store, log: logger,
-		sources: source.Chain{slsk},
-		lib:     lib,
+		sources: chain(sourceNames(o.sources), slsk, &archive.Strategy{
+			// archive.org asks API clients to go easy on it.
+			Limiter: rate.NewLimiter(rate.Every(time.Second), 2),
+			Library: lib,
+			Logf:    logger.Printf,
+			Config: archive.Config{
+				BaseURL:         archiveURL,
+				Formats:         formats,
+				MinBitrate:      g.minBitrate,
+				AutoThreshold:   g.auto,
+				ReviewThreshold: o.reviewTh,
+				MaxCandidates:   o.maxCands,
+				StallTimeout:    o.stallTimeout,
+			},
+		}),
+		lib: lib,
 	}
 	r.withReview.Store(o.includeReview)
 	r.live, r.paused, r.parked = map[int]bool{}, map[int]bool{}, map[int]dlJob{}
 	r.running = map[int]context.CancelCauseFunc{}
 	return r
+}
+
+// archiveURL overrides the archive.org address (tests).
+var archiveURL string
+
+// knownSources are the strategies --sources accepts.
+var knownSources = []string{source.Soulseek, archive.Name}
+
+// sourceNames is --sources, or soulseek when it is empty.
+func sourceNames(names []string) []string {
+	if len(names) == 0 {
+		return []string{source.Soulseek}
+	}
+	return names
+}
+
+// checkSources validates --sources.
+func checkSources(names []string) ([]string, error) {
+	names = sourceNames(names)
+	for i, n := range names {
+		if !slices.Contains(knownSources, n) {
+			return nil, fmt.Errorf("--sources: unknown source %q (known: %s)", n, strings.Join(knownSources, ", "))
+		}
+		if slices.Contains(names[:i], n) {
+			return nil, fmt.Errorf("--sources: %s is listed twice", n)
+		}
+	}
+	return names, nil
+}
+
+// chain picks the named strategies, in the given order.
+func chain(names []string, all ...source.Strategy) source.Chain {
+	var c source.Chain
+	for _, n := range names {
+		for _, s := range all {
+			if s.Name() == n {
+				c = append(c, s)
+			}
+		}
+	}
+	return c
 }
 
 // readInput reads the wanted tracks from the --csv and --spotify files.
@@ -236,10 +294,16 @@ func run(ctx context.Context, g *globalFlags, o runOptions) error {
 		}
 	}
 
-	client := g.client()
-	stderrf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
-	if err := ensureSlskd(ctx, client, g.slskdURL, o.slskdDownloads, stderrf); err != nil {
+	names, err := checkSources(o.sources)
+	if err != nil {
 		return err
+	}
+	client := g.client()
+	if slices.Contains(names, source.Soulseek) {
+		stderrf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) }
+		if err := ensureSlskd(ctx, client, g.slskdURL, o.slskdDownloads, stderrf); err != nil {
+			return err
+		}
 	}
 
 	if err := ensureParent(o.logsFile); err != nil {
@@ -950,10 +1014,14 @@ func quality(c *results.Candidate) string {
 	if c == nil {
 		return ""
 	}
+	q := c.Ext
 	if c.BitRate > 0 && !c.Lossless() {
-		return fmt.Sprintf("%s %d", c.Ext, c.BitRate)
+		q = fmt.Sprintf("%s %d", c.Ext, c.BitRate)
 	}
-	return c.Ext
+	if src := source.Of(*c); src != source.Soulseek {
+		q += " · " + src
+	}
+	return q
 }
 
 func uncertain(r *results.Result) string {

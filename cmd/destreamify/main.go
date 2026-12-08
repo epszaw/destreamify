@@ -118,6 +118,7 @@ resumable: tracks already downloaded are skipped.`,
 	f.DurationVar(&o.peerCooldown, "peer-cooldown", 10*time.Minute, "skip a peer this long after it was overwhelmed or unreachable")
 	f.BoolVar(&o.retryMissing, "retry-missing", false, "search again tracks that were not found (or uncertain) in earlier runs")
 	f.BoolVar(&o.includeReview, "include-review", false, "also download uncertain matches")
+	f.StringSliceVar(&o.sources, "sources", []string{"soulseek"}, "where to search and download, most preferred first: soulseek, archive (Internet Archive, Creative Commons items only)")
 	f.IntVar(&o.albumThreshold, "album-threshold", 0, "download the whole album folder from one peer when at least N tracks to search are from that album (0 = off)")
 	f.BoolVar(&o.force, "force", false, "download again tracks downloaded in earlier runs, overwriting files in --output")
 	root.PersistentFlags().StringVar(&g.slskdURL, "slskd-url", envOr("SLSKD_URL", "http://localhost:5030"), "slskd base URL (env SLSKD_URL)")
